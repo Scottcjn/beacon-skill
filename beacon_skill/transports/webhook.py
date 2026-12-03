@@ -2,18 +2,19 @@
 
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, Dict, Optional
 
 import requests
 
-from ..codec import decode_envelopes, verify_envelope
-from ..guard import check_envelope_window
 from ..identity import AgentIdentity
-from ..inbox import _learn_key_from_envelope, load_known_keys, save_known_keys
 from ..rate_limiter import RateLimiter
-from ..storage import append_jsonl
+from .webhook_inbox import (
+    MAX_BODY_SIZE,
+    InboxRequestError,
+    parse_envelopes,
+    store_envelopes,
+)
 
 
 class WebhookHandler(BaseHTTPRequestHandler):
@@ -76,7 +77,6 @@ class WebhookHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "Not found"})
             return
 
-        MAX_BODY_SIZE = 1_048_576  # 1 MB
         raw_length = self.headers.get("Content-Length", "0")
         try:
             content_length = int(raw_length)
@@ -91,94 +91,19 @@ class WebhookHandler(BaseHTTPRequestHandler):
             return
         body = self.rfile.read(content_length).decode("utf-8", errors="replace")
 
-        # Try to parse as JSON (envelope or raw text).
-        envelopes = []
         try:
-            data = json.loads(body)
-            if isinstance(data, dict) and "kind" in data:
-                # Single envelope object.
-                envelopes = [data]
-            elif isinstance(data, dict) and "text" in data:
-                # Wrapped text with embedded envelopes.
-                if not isinstance(data["text"], str):
-                    self._send_json(400, {"error": "Invalid 'text' field: must be string"})
-                    return
-                envelopes = decode_envelopes(data["text"])
-            elif isinstance(data, list):
-                envelopes = data
-        except json.JSONDecodeError:
-            # Try raw text with embedded envelopes.
-            envelopes = decode_envelopes(body)
+            envelopes = parse_envelopes(body)
+        except InboxRequestError as exc:
+            self._send_json(exc.status, exc.payload())
+            return
 
         if not envelopes:
             self._send_json(400, {"error": "No beacon envelopes found"})
             return
 
-        known_keys = load_known_keys()
-        results = []
-        accepted = 0
-
-        for env in envelopes:
-            if not isinstance(env, dict):
-                results.append(
-                    {
-                        "nonce": "",
-                        "kind": "",
-                        "verified": False,
-                        "accepted": False,
-                        "reason": "invalid_envelope",
-                    }
-                )
-                continue
-
-            _learn_key_from_envelope(env, known_keys)
-            verified = verify_envelope(env, known_keys=known_keys)
-
-            nonce = str(env.get("nonce") or "")
-            kind = str(env.get("kind") or "")
-            # Any present, non-None sig means "signed": a malformed falsy sig
-            # ([], 0, "") must be rejected, not treated as legacy unsigned.
-            signed = env.get("sig") is not None
-
-            accepted_env = False
-            reason = "ok"
-
-            if signed:
-                # Signed envelopes must be verifiable before any nonce/time checks.
-                if verified is False:
-                    reason = "signature_invalid"
-                elif verified is None:
-                    reason = "signature_unverifiable"
-                else:
-                    ok, reason = check_envelope_window(env)
-                    accepted_env = ok
-            else:
-                # Legacy unsigned envelopes are still accepted for backward compatibility.
-                accepted_env = True
-                reason = "legacy_unsigned"
-
-            if accepted_env:
-                record = {
-                    "platform": "webhook",
-                    "from": self.client_address[0],
-                    "received_at": time.time(),
-                    "text": body,
-                    "envelopes": [env],
-                }
-                append_jsonl("inbox.jsonl", record)
-                accepted += 1
-
-            results.append(
-                {
-                    "nonce": nonce,
-                    "kind": kind,
-                    "verified": verified,
-                    "accepted": accepted_env,
-                    "reason": reason,
-                }
-            )
-
-        save_known_keys(known_keys)
+        accepted, results = store_envelopes(
+            envelopes, platform="webhook", sender=self.client_address[0]
+        )
 
         if accepted == 0:
             self._send_json(400, {"ok": False, "received": 0, "results": results, "error": "no_valid_envelopes"})
