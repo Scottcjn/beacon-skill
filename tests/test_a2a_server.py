@@ -306,7 +306,10 @@ def test_legacy_aliases_answer_in_v03_shape(client):
         ('{"jsonrpc":"2.0","id":1}', models.ERR_INVALID_REQUEST),
         ('{"jsonrpc":"2.0","id":1,"method":5}', models.ERR_INVALID_REQUEST),
         ('{"jsonrpc":"2.0","id":1,"method":"Nope"}', models.ERR_METHOD_NOT_FOUND),
-        ('{"jsonrpc":"2.0","id":1,"method":"SendStreamingMessage","params":{}}', models.ERR_UNSUPPORTED_OPERATION),
+        # Streaming is on by default, so a missing message is an invalid-params error
+        # (streaming=False -> -32004 is covered in test_a2a_streaming.py).
+        ('{"jsonrpc":"2.0","id":1,"method":"SendStreamingMessage","params":{}}', models.ERR_INVALID_PARAMS),
+        ('{"jsonrpc":"2.0","id":1,"method":"SubscribeToTask","params":{}}', models.ERR_UNSUPPORTED_OPERATION),
         ('{"jsonrpc":"2.0","id":1,"method":"ListTasks","params":{}}', models.ERR_UNSUPPORTED_OPERATION),
         ('{"jsonrpc":"2.0","id":1,"method":"GetTask","params":["x"]}', models.ERR_INVALID_PARAMS),
         ('{"jsonrpc":"2.0","id":1,"method":"GetTask","params":{}}', models.ERR_INVALID_PARAMS),

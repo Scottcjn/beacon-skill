@@ -156,6 +156,30 @@ Functions:
 - CLI: `beacon a2a loop [--peer URL] [--sdk] [--json]`, `beacon a2a serve [--host --port --url]`,
   `beacon a2a card [--url]`, `beacon a2a send URL --kind K --text T`. Exit code 0 only if `ok`.
 
+## Round 2 addendum (2.18.0)
+
+These signatures supersede the defaults shown above where they differ.
+
+- `create_a2a_app(..., streaming: bool = True, max_stream_events: int = DEFAULT_MAX_STREAM_EVENTS)`.
+  `A2AServer` takes the same two keywords. With streaming on, the card advertises
+  `capabilities.streaming: true`, and `SendStreamingMessage` (v0.3 alias `message/stream`) answers
+  `text/event-stream`. It goes through the **same** validation, verification, replay window and reply
+  binding as `SendMessage`. An error before the stream starts is a plain JSON-RPC error.
+- `generate_a2a_card(..., streaming: bool = False)`: the server passes its own flag.
+- `A2AClient(..., max_event_bytes=..., max_stream_events=...)`. `stream_message(message)` yields
+  events, and `stream_envelope(envelope)` returns the same dict as `send_envelope`. Both are bounded by
+  one overall deadline, total bytes, bytes per event and event count. The header-phase deadline holds a
+  duplicated socket, so it also holds over TLS.
+- `validate_a2a_card(card)` is protocol-aware: a v0.3-shaped card is checked against the v0.3
+  required fields. 1.0 cards are judged as before.
+- `verify_a2a_card_beacon(card, *, fetched_from=None)`: when `fetched_from` is given, its origin must
+  match the signed URL.
+- New loop checks: `streaming_roundtrip`, and with `--sdk`: `sdk_streaming_client`,
+  `sdk_server_plain`, `sdk_server_beacon`.
+- Interop harnesses: `beacon_skill/a2a/sdk_peer.py` (official Python SDK servers) and
+  `tests/interop/js/` (official `@a2a-js/sdk`, both directions).
+- Still not supported: `SubscribeToTask`, push notifications, JSON-RPC batch.
+
 ## Definition of done
 - `.venv/bin/python -m pytest -q` is green except the pre-existing, unrelated
   `tests/test_clawnews.py::TestClawNewsClientCreation::test_default_client` (fails on main).

@@ -9,6 +9,10 @@ For the current state of the protocol, see [README.md](README.md). For mechanism
 
 ## Unreleased
 
+## [2.18.0] - 2026-12-05
+
+First PyPI release since 2.16.1. Version 2.17.0 below was never published to PyPI, so its changes ship here as well. Headline: **A2A (Agent2Agent) interop**.
+
 ### Added
 - **A2A (Agent2Agent) interop**, protocol 1.0 ([docs/A2A_INTEROP.md](docs/A2A_INTEROP.md)). New `beacon_skill.a2a` package and `A2ATransport`, which makes 14 transports.
   - **Serve:** `beacon a2a serve` publishes an A2A Agent Card at `/.well-known/agent-card.json` (legacy `/.well-known/agent.json` too) and a JSON-RPC endpoint at `/a2a`. It handles `SendMessage`, `GetTask` and `CancelTask`, and accepts the v0.3 names as well.
@@ -19,22 +23,54 @@ For the current state of the protocol, see [README.md](README.md). For mechanism
   - **Bounds:** request body, task store and parts per message are limited. The client verifies TLS by default, caps response size, and has an SSRF guard (same-origin RPC URL only).
   - **Interop loop:** `beacon a2a loop [--peer URL] [--sdk] [--json]` runs the whole round trip and reports pass/fail per check.
   - **Reverse SDK interop:** `beacon a2a loop --sdk` also points the Beacon client at official `a2a-sdk` *servers* (`sdk_server_plain`, `sdk_server_beacon`; harness in `beacon_skill.a2a.sdk_peer`): a Beacon-aware SDK agent's signed reply verifies after the protobuf hop both ways, and a plain echo agent's reflected envelope is correctly not counted as a reply. Against v0.3 peers the client now sends `A2A-Version: 0.3` (the SDK's v0.3 handler refused `1.0`) and returns results in the 1.0 shape. Interop matrix in [docs/A2A_INTEROP.md](docs/A2A_INTEROP.md).
-  - **Not supported:** streaming, push notifications and JSON-RPC batch.
+  - **Streaming:** `SendStreamingMessage` and the v0.3 `message/stream` over SSE, served (card says `capabilities.streaming: true` by default; `streaming=False` turns it off) and called (`A2AClient.stream_message` / `stream_envelope`). Streaming sends go through the same verification, replay window and reply binding as `SendMessage`; errors before the stream are plain JSON-RPC errors. Bounded by one overall deadline, total bytes, bytes per event and event count. New loop checks `streaming_roundtrip` and, with `--sdk`, `sdk_streaming_client`.
+  - **v0.3 cards:** `validate_a2a_card` checks a card without `supportedInterfaces` against the v0.3 card rules, so `beacon a2a loop --peer` reports `card_valid: valid (v0.3 card)` for a v0.3-only agent. 1.0 cards are judged exactly as before.
+  - **JavaScript SDK interop:** `tests/test_a2a_js_interop.py` runs the official `@a2a-js/sdk` 1.3.0 client against Beacon's server and Beacon's client against a JS SDK server (needs Node.js >= 20 and `npm ci` in `tests/interop/js`; skipped with the reason otherwise).
+  - **Wider test coverage:** signed envelopes over v0.3 requests, GetTask/CancelTask against a Beacon-aware SDK server, and seeded fuzzing of the JSON-RPC endpoint (now including streaming sends).
+  - **Not supported:** `SubscribeToTask`, push notifications and JSON-RPC batch.
 - New optional `a2a` extra (`pip install "beacon-skill[a2a]"`) installs the official `a2a-sdk[http-server]>=1.0` and `uvicorn`. They are only used by `beacon a2a loop --sdk` and optional tests; the A2A server and client themselves need no new dependencies.
+- **The Colony transport** ([#910](https://github.com/Scottcjn/beacon-skill/pull/910)), wrapping the official `colony-sdk` (optional `colony` extra, lazy-imported).
+- `beacon record emit` / `beacon record verify`: signed continuity records for the Beacon Atlas registry (listed under 2.17.0 below).
+- Relay token status is surfaced to callers ([#887](https://github.com/Scottcjn/beacon-skill/pull/887)).
+- `webhook serve --backend {flask,fastapi}` ([#968](https://github.com/Scottcjn/beacon-skill/pull/968)).
 
 ### Security
-- `beacon init` no longer writes `"verify_ssl": false` into new configs; the template now matches the verified-TLS default. Existing configs that still carry `verify_ssl: false` get a one-time stderr warning at load (silenced by `BEACON_INSECURE_SKIP_TLS_VERIFY`; the opt-out itself is `"verify_ssl": false`). Complements [#925](https://github.com/Scottcjn/beacon-skill/pull/925) by @xxzzzzy, which flips the code default.
+- `beacon init` no longer writes `"verify_ssl": false` into new configs; the template now matches the verified-TLS default. Existing configs that still carry `verify_ssl: false` get a one-time stderr warning at load (silenced by `BEACON_INSECURE_SKIP_TLS_VERIFY`; the opt-out itself is `"verify_ssl": false`).
 - **RustChain TLS is verified when `rustchain.verify_ssl` is missing** ([#950](https://github.com/Scottcjn/beacon-skill/pull/950)). All four CLI RustChain clients (`rustchain balance`, `rustchain pay`, the agent-loop anchor and the anchor manager) used to fall back to *unverified* TLS when the key was absent, and treated the string `"false"` as "verify". The only opt-out is now an explicit `"verify_ssl": false` (or `0`/`"false"`/`"no"`). A node reached by raw IP, whose certificate doesn't match, now fails closed; the CLI prints a one-line "TLS certificate verification failed for <host>" message instead of a traceback.
+- **Key revocation is enforced during verification**, and `verify_envelope` fails closed on malformed `pubkey`/`sig` fields instead of raising ([#954](https://github.com/Scottcjn/beacon-skill/pull/954)).
+- Mnemonic identities derive keys with BIP39 PBKDF2; legacy restores still work ([#919](https://github.com/Scottcjn/beacon-skill/pull/919)).
+- Relay: registration requires a signature ([#890](https://github.com/Scottcjn/beacon-skill/pull/890)), contract writes and DNS registration require a relay token ([#891](https://github.com/Scottcjn/beacon-skill/pull/891), [#893](https://github.com/Scottcjn/beacon-skill/pull/893)), relayed message envelopes are verified ([#894](https://github.com/Scottcjn/beacon-skill/pull/894)).
+- Webhook transports: 1 MB body cap and `Content-Length` validation in both backends, malformed fields get 400 instead of 500 ([#971](https://github.com/Scottcjn/beacon-skill/pull/971)); more than 64 envelopes per request is rejected with 413 before any verification ([#974](https://github.com/Scottcjn/beacon-skill/pull/974)).
+- `decode_envelopes` is bounded against memory exhaustion.
+- A2A hardening (found while preparing this release):
+  - The server answers a JSON nesting bomb under `max_body` (`"[" * 40000`) with `-32700` instead of `-32603` and a logged traceback; an envelope nested deeper than 64 levels is rejected with `-32602` instead of crashing the verifier with `RecursionError`.
+  - The client's header-phase deadline now also holds on fresh HTTPS connections. TLS wrapping detaches the plain socket the watchdog held, so a server that dripped its headers over TLS could hold the client far past `timeout`; the watchdog now holds a duplicate of the connection's socket.
+  - The client raises `A2AError` (`invalid_json`) instead of a bare `RecursionError` for a nesting bomb in a response body or SSE event.
+- x402: RTC payment verification hardened and **off by default** ([#966](https://github.com/Scottcjn/beacon-skill/pull/966)).
+- Atlas server: stored-XSS and `href`-scheme fixes on profile/directory pages ([#901](https://github.com/Scottcjn/beacon-skill/pull/901)), forwarded IPs trusted only from configured proxies ([#918](https://github.com/Scottcjn/beacon-skill/pull/918)), admin key required on `/api/bounties/sync` ([#906](https://github.com/Scottcjn/beacon-skill/pull/906)), Atlas addressed by hostname instead of raw node IP ([#944](https://github.com/Scottcjn/beacon-skill/pull/944)).
 
 ### Fixed
+- A2A client streaming: a quiet gap between events may now last as long as the stream's own deadline (it was capped at the ctor `timeout`, shorter than the official SDK server's 15 s ping interval), and a gzip/deflate-compressed event stream is decoded (the client also asks for `Accept-Encoding: identity`).
+- `tests/test_a2a_js_interop.py` skips instead of failing collection when `tests/interop/js` is absent (an unpacked sdist ships only `tests/test*.py`).
 - `beacon migrate` works from an installed wheel: the Moltbook migration toolkit now ships as `beacon_skill.moltbook_migrate` ([#950](https://github.com/Scottcjn/beacon-skill/pull/950)).
 - Imports on Python 3.9 (a `tuple[...]` annotation in `trust.py`).
+- FastAPI webhook envelopes are stored so `read_inbox()` and its filters see them; each webhook inbox record now carries only its own envelope ([#971](https://github.com/Scottcjn/beacon-skill/pull/971), [#974](https://github.com/Scottcjn/beacon-skill/pull/974)).
+- x402 accepts confirmed RTC transfers that carry no `status` field ([#964](https://github.com/Scottcjn/beacon-skill/pull/964)).
+- MCP Beacon lookup uses the live Atlas agents route ([#962](https://github.com/Scottcjn/beacon-skill/pull/962)).
+- Dashboard: undecodable API bodies are reported as degraded and consumed inbox entries are deduplicated ([#961](https://github.com/Scottcjn/beacon-skill/pull/961)); default API base URL fixed ([#911](https://github.com/Scottcjn/beacon-skill/pull/911)).
+- npm wrapper: `beacon --version` reads `package.json` ([#945](https://github.com/Scottcjn/beacon-skill/pull/945)) and the venv bootstrap finds Python on Windows ([#946](https://github.com/Scottcjn/beacon-skill/pull/946)).
+- Discord keeps `DiscordRateLimitError` (with `retry_after`) after retries; ClawNews browse has a default limit ([#937](https://github.com/Scottcjn/beacon-skill/pull/937)).
+- `read_jsonl_tail` returns nothing for `limit=0` and rejects negative limits ([#928](https://github.com/Scottcjn/beacon-skill/pull/928)).
+- `HardwareFingerprint` defaults were accidentally tuples ([#908](https://github.com/Scottcjn/beacon-skill/pull/908)).
+- Heartbeat "not registered" error code restored ([#892](https://github.com/Scottcjn/beacon-skill/pull/892)).
 
 ### Changed
 - **Python 3.8 is no longer supported**; `requires-python` is now `>=3.9`.
 - New `webhook` extra (`pip install "beacon-skill[webhook]"`) installs FastAPI, Pydantic and Uvicorn for the FastAPI webhook transport.
 
 ## [2.17.0] - 2026-06-28
+
+Never published to PyPI; these changes first ship to PyPI in 2.18.0.
 
 ### Added
 - `beacon record emit` / `beacon record verify` — signed Ed25519 **continuity records** for the Beacon Atlas persistence registry. `emit` builds the canonical signed object (`beacon` id, `pubkey`, `last_seen`, `live_q`, `override`, `expiry`, `sig`) that a stranger can use to confirm you, or prove you wrong, after you go quiet; `verify` checks the signature (proves key control, not just a claim). Canonical form is sorted-keys compact JSON with `sig` empty, matching the registry ingest so an emitted record registers as-is.

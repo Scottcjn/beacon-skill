@@ -11,7 +11,11 @@
   ``sdk_server_beacon``: an SDK agent that verifies and signs Beacon
   envelopes), see :mod:`beacon_skill.a2a.sdk_peer`. All Beacon state (inbox, nonce cache, known keys) is
   redirected to a temporary directory for the duration of the run, so
-  ``~/.beacon`` is never read or written.
+  ``~/.beacon`` is never read or written. ``streaming_roundtrip`` streams a
+  signed envelope with ``A2AClient.stream_envelope`` (SSE: Task, working
+  statusUpdate, final Task); with ``use_sdk=True``, ``sdk_streaming_client``
+  does the same with the official client built with
+  ``ClientConfig(streaming=True)``.
 * **Peer mode** (``peer_url`` given): talks to a foreign A2A agent. Only
   checks that make sense without controlling the far side are run: card fetch,
   card validity, a plain message send and the response shape.
@@ -44,6 +48,7 @@ from .models import (
     TASK_STATE_CANCELED,
     TASK_STATE_COMPLETED,
     TASK_STATE_REJECTED,
+    TASK_STATE_WORKING,
     TASK_STATES,
     make_message,
     text_part,
@@ -202,10 +207,15 @@ def _run_coro(coro_factory: Callable[[], Any], timeout: float) -> Any:
     return box.get("value")
 
 
-def sdk_send(base_url: str, message: Dict[str, Any], timeout: float) -> List[Dict[str, Any]]:
+def sdk_send(
+    base_url: str, message: Dict[str, Any], timeout: float, *, streaming: bool = False
+) -> List[Dict[str, Any]]:
     """Send ``message`` (A2A 1.0 JSON dict) with the official a2a-sdk client.
 
-    Returns the list of ``StreamResponse`` objects as JSON dicts.
+    Returns the list of ``StreamResponse`` objects as JSON dicts. With
+    ``streaming=True`` the client is built with ``ClientConfig(streaming=True)``
+    and, when the card advertises ``capabilities.streaming``, it calls
+    ``SendStreamingMessage`` and yields one StreamResponse per SSE event.
     """
     from a2a.client import ClientConfig, create_client
     from a2a.types import Message, SendMessageRequest
@@ -214,7 +224,7 @@ def sdk_send(base_url: str, message: Dict[str, Any], timeout: float) -> List[Dic
     proto_msg = json_format.ParseDict(message, Message(), ignore_unknown_fields=False)
 
     async def go() -> List[Dict[str, Any]]:
-        client = await create_client(base_url, ClientConfig(streaming=False))
+        client = await create_client(base_url, ClientConfig(streaming=streaming))
         out: List[Dict[str, Any]] = []
         try:
             async for ev in client.send_message(SendMessageRequest(message=proto_msg)):
@@ -361,6 +371,29 @@ def _local_checks(checks: _Checks, *, use_sdk: bool, timeout: float) -> None:
                 return False, "rejected with code %r (expected %d)" % (code, ERR_TASK_NOT_CANCELABLE)
             return False, "a terminal task was canceled"
 
+        def streaming_roundtrip() -> Tuple[bool, str]:
+            env = signed_envelope(ident_a, "hello", "hello from A via A2A streaming")
+            res = client.stream_envelope(env)
+            events = res.get("events") or []
+            names = [next(iter(e)) for e in events]
+            problems: List[str] = []
+            if names != ["task", "statusUpdate", "task"]:
+                problems.append("events %r, expected task, statusUpdate, task" % (names,))
+            elif _task_state(events[1]["statusUpdate"]) != TASK_STATE_WORKING:
+                problems.append("statusUpdate state %r" % (_task_state(events[1]["statusUpdate"]),))
+            task = res.get("result") or {}
+            if _task_state(task) != TASK_STATE_COMPLETED:
+                problems.append("final state %r" % (_task_state(task),))
+            meta = _beacon_meta(task)
+            if meta.get("inbound_verified") is not True or meta.get("inbound_agent_id") != ident_a.agent_id:
+                problems.append("B did not verify A's envelope: %r" % (meta,))
+            if res.get("reply_verified") is not True or res.get("reply_agent_id") != ident_b.agent_id:
+                problems.append("reply not verified at A: signature=%r reason=%r" % (
+                    res.get("reply_signature"), res.get("reply_unbound_reason")))
+            if problems:
+                return False, "; ".join(problems)
+            return True, "SSE %s; A -> B verified; B's signed reply verified at A" % ", ".join(names)
+
         checks.run("card_fetch", card_fetch)
         checks.run("card_valid", card_valid)
         checks.run("card_beacon_identity", card_beacon_identity)
@@ -370,11 +403,13 @@ def _local_checks(checks: _Checks, *, use_sdk: bool, timeout: float) -> None:
         checks.run("replay_rejected", replay_rejected)
         checks.run("get_task", get_task)
         checks.run("cancel_terminal_rejected", cancel_terminal_rejected)
+        checks.run("streaming_roundtrip", streaming_roundtrip)
 
         if use_sdk:
             available, reason = _sdk_available()
             if not available:
                 checks.skip("sdk_client", reason)
+                checks.skip("sdk_streaming_client", reason)
             else:
                 def sdk_client() -> Tuple[bool, str]:
                     env = signed_envelope(ident_a, "hello", "hello from the official a2a-sdk client")
@@ -399,6 +434,32 @@ def _local_checks(checks: _Checks, *, use_sdk: bool, timeout: float) -> None:
                     return True, "a2a-sdk client -> B verified; B reply verified after protobuf hop"
 
                 checks.run("sdk_client", sdk_client)
+
+                def sdk_streaming_client() -> Tuple[bool, str]:
+                    env = signed_envelope(ident_a, "hello", "hello from the official a2a-sdk streaming client")
+                    events = sdk_send(base_url, envelope_to_message(env), timeout, streaming=True)
+                    names = [next(iter(e), None) for e in events]
+                    if names != ["task", "statusUpdate", "task"]:
+                        return False, "expected task, statusUpdate, task over SSE; got %r" % (names,)
+                    obj = events[-1]["task"]
+                    if _task_state(obj) != TASK_STATE_COMPLETED:
+                        return False, "SDK saw final state %r" % (_task_state(obj),)
+                    meta = _beacon_meta(obj)
+                    if meta.get("inbound_verified") is not True or meta.get("inbound_agent_id") != ident_a.agent_id:
+                        return False, "B did not verify the SDK-carried envelope: %r" % (meta,)
+                    status_msg = (obj.get("status") or {}).get("message")
+                    if not isinstance(status_msg, dict):
+                        return False, "final task has no status message"
+                    inbound = message_to_inbound(status_msg)  # handles protobuf int->float
+                    if inbound["verified"] is not True or inbound["agent_id"] != ident_b.agent_id:
+                        return False, "B's reply did not verify after the SDK hop: %r" % (
+                            {k: inbound[k] for k in ("verified", "agent_id", "kind")},)
+                    if (inbound.get("envelope") or {}).get("re") != env.get("nonce"):
+                        return False, "reply re does not echo the sent nonce"
+                    return True, ("a2a-sdk ClientConfig(streaming=True) -> SSE task, statusUpdate, task; "
+                                  "B verified the envelope; B reply verified after protobuf hop")
+
+                checks.run("sdk_streaming_client", sdk_streaming_client)
 
             _sdk_server_checks(checks, ident_a, timeout=timeout)
     finally:
@@ -492,7 +553,7 @@ def _sdk_server_checks(checks: _Checks, ident_a: Any, *, timeout: float) -> None
 
 
 def _peer_checks(checks: _Checks, peer_url: str, *, use_sdk: bool, timeout: float) -> None:
-    from .card import validate_a2a_card, verify_a2a_card_beacon
+    from .card import _is_v03_card, validate_a2a_card, verify_a2a_card_beacon
     from .client import A2AClient
 
     client = A2AClient(peer_url, timeout=timeout)
@@ -508,7 +569,9 @@ def _peer_checks(checks: _Checks, peer_url: str, *, use_sdk: bool, timeout: floa
         if "card" not in state:
             return False, "no card (card_fetch failed)"
         problems = validate_a2a_card(state["card"])
-        return (not problems), ("valid" if not problems else "; ".join(problems))
+        if problems:
+            return False, "; ".join(problems)
+        return True, "valid (v0.3 card)" if _is_v03_card(state["card"]) else "valid"
 
     def plain_message() -> Tuple[bool, str]:
         msg = make_message(ROLE_USER, [text_part("hello from a Beacon A2A interop loop")])

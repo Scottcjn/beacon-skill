@@ -1,0 +1,13 @@
+{
+  "name": "beacon-a2a-js-interop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Interop harness: @a2a-js/sdk client/server <-> Beacon A2A (driven by tests/test_a2a_js_interop.py)",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@a2a-js/sdk": "1.3.0",
+    "express": "5.1.0"
+  }
+}

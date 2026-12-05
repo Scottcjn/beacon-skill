@@ -39,6 +39,11 @@ from .models import (
 
 ENVELOPE_KEY = "beacon_envelope"
 _MAX_SAFE_INT = 2 ** 53
+#: Deepest nesting accepted inside an inbound ``beacon_envelope``. Real
+#: envelopes are a few levels deep; the cap keeps the recursive float
+#: normalization and canonical-JSON signature check far from Python's
+#: recursion limit, so hostile nesting is a clean JSON-RPC error, not a crash.
+MAX_ENVELOPE_DEPTH = 64
 
 
 def _envelope_text(envelope: Dict[str, Any]) -> str:
@@ -165,7 +170,13 @@ def _int_floats(value: Any) -> Any:
 
 
 def _verify(envelope: Dict[str, Any], known_keys: Any):
-    """Return ``(result, envelope_used)``; result is True/False/None as codec."""
+    """Return ``(result, envelope_used)``; result is True/False/None as codec.
+
+    An envelope nested deeper than ``MAX_ENVELOPE_DEPTH`` is refused
+    (``False``) without any recursive work.
+    """
+    if _too_deep(envelope, MAX_ENVELOPE_DEPTH):
+        return False, envelope
     result = codec.verify_envelope(envelope, known_keys=known_keys)
     if result is True:
         return True, envelope
@@ -187,6 +198,23 @@ def _has_float(value: Any) -> bool:
     return False
 
 
+def _too_deep(value: Any, limit: int) -> bool:
+    """True if ``value`` nests dicts/lists more than ``limit`` levels (iterative)."""
+    stack = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict):
+            children = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if depth > limit:
+            return True
+        stack.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+    return False
+
+
 def message_to_inbound(msg: Dict[str, Any], *, known_keys: Any = None) -> Dict[str, Any]:
     """Turn an inbound A2A Message into a Beacon inbound record.
 
@@ -195,6 +223,8 @@ def message_to_inbound(msg: Dict[str, Any], *, known_keys: Any = None) -> Dict[s
       raises ``A2AValidationError(ERR_INVALID_PARAMS)``; never downgraded.
     - Envelope present but unverifiable (unsigned, or no public key available):
       ``verified=False``; the claimed agent_id is reported as-is.
+    - Envelope nested deeper than ``MAX_ENVELOPE_DEPTH``: raises
+      ``A2AValidationError(ERR_INVALID_PARAMS)`` before any recursive work.
     - No envelope: ``verified=False``, ``kind="a2a_message"``, ``text`` is
       the joined A2A text parts.
     - Envelope present: ``text`` is the envelope's own ``text`` (``""`` if
@@ -225,6 +255,10 @@ def message_to_inbound(msg: Dict[str, Any], *, known_keys: Any = None) -> Dict[s
         return inbound
     if not isinstance(raw, dict):
         raise A2AValidationError("beacon_envelope must be an object", ERR_INVALID_PARAMS)
+    if _too_deep(raw, MAX_ENVELOPE_DEPTH):
+        raise A2AValidationError(
+            f"beacon_envelope is nested more than {MAX_ENVELOPE_DEPTH} levels deep", ERR_INVALID_PARAMS
+        )
 
     result, envelope = _verify(raw, known_keys)
     if result is False:

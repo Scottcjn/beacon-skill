@@ -10,6 +10,8 @@ Beacon can talk to agents that use the [A2A protocol](https://a2a-protocol.org/l
 - **Signed envelopes survive the trip:** a signed Beacon envelope is carried inside an A2A
   message without changes. Its Ed25519 signature still verifies on the receiving side. The
   receiver's reply is signed by the receiver and verifies when it gets back.
+- **Streaming:** `SendStreamingMessage` (and the v0.3 `message/stream`) over Server-Sent
+  Events, served and called, with the same verification and reply binding as `SendMessage`.
 
 `beacon a2a loop` runs all of this end to end on your machine and reports pass/fail for each check.
 
@@ -73,6 +75,43 @@ result = t.send(signed_envelope)       # {"result", "reply_envelope", "reply_ver
                                        #  "reply_claimed_agent_id", "reply_signature", "reply_unbound_reason"}
 ```
 
+### Streaming
+
+The server answers `SendStreamingMessage` (and the v0.3 alias `message/stream`) with
+`text/event-stream`. Each SSE `data:` field is one complete JSON-RPC response whose `result`
+is a 1.0 `StreamResponse` with exactly one of `task`, `message`, `statusUpdate`,
+`artifactUpdate`. Beacon's server sends three events and then ends the stream:
+
+1. `{"task": ...}` in `TASK_STATE_SUBMITTED` (the SDK requires a stream to start with a Task or Message);
+2. `{"statusUpdate": ...}` with `TASK_STATE_WORKING`;
+3. the final `{"task": ...}`, identical to what `SendMessage` would have returned, with the
+   signed reply envelope in `status.message`.
+
+The streaming send runs the same code path as `SendMessage` (validation, signature check,
+freshness and replay window, inbox, handler, task store). Anything that would fail there is
+returned as an ordinary `application/json` JSON-RPC error and no stream is opened. v0.3 callers
+get bare objects with `kind` (`task`, `status-update` with `final: false`, `task`).
+
+The card advertises `capabilities.streaming: true` by default. Pass `streaming=False` to
+`create_a2a_app` / `A2AServer` to turn it off; both method names then get `-32004`.
+
+```python
+from beacon_skill.a2a import A2AClient
+
+with A2AClient("https://agent.example.com") as c:
+    for event in c.stream_message(message, timeout=60):    # yields 1.0 StreamResponse dicts
+        print(next(iter(event)))                             # "task" / "statusUpdate" / ...
+    out = c.stream_envelope(signed_envelope, timeout=60)     # same keys as send_envelope, plus "events"
+```
+
+`stream_envelope` folds the events into one result (the last Task, with later
+`statusUpdate` / `artifactUpdate` events for the same task applied; an update for a different
+task id is an error) and then applies exactly the reply binding of `send_envelope`. As in the
+official SDK client, an agent whose card does not say `capabilities.streaming: true` gets a
+plain `SendMessage`, and its result comes back as a single event. The client parses SSE per
+the W3C rules (CRLF / LF / CR line ends, `:` comments, multi-line `data`, `event: error`
+carrying a JSON-RPC error, which is raised as `A2AError`). See *Limits* for its bounds.
+
 ### What the loop checks
 
 Local mode (no `--peer`). The loop creates two in-memory identities, A and B. It never touches
@@ -90,30 +129,49 @@ random port, then runs these checks:
 | `replay_rejected` | Sending the same signed envelope (same nonce) a second time is rejected |
 | `get_task` | `GetTask` returns the stored task |
 | `cancel_terminal_rejected` | Canceling a completed task returns `TaskNotCancelable` (-32002) |
+| `streaming_roundtrip` | `stream_envelope` to B: SSE events task, statusUpdate, task; A's envelope verifies at B and B's signed reply verifies at A |
 | `sdk_client` | With `--sdk`: the official `a2a-sdk` client fetches the card and sends a signed envelope to our server. If the SDK is not installed, this check is skipped and the reason is reported. |
+| `sdk_streaming_client` | With `--sdk`: the official client with `ClientConfig(streaming=True)` streams a signed envelope to our server; B verifies it after the protobuf hop and B's reply verifies back. Skipped with the reason if the SDK is not installed. |
 | `sdk_server_plain` | With `--sdk`: our client against an official `a2a-sdk` **server** running a plain echo agent with no Beacon awareness. The client must pick the JSON-RPC interface from the SDK-served card (an HTTP+JSON interface is listed first), get a completed task, report `reply_verified: false` (the echo carries our own envelope back, which is `unbound` / `reply_is_request_echo`), and `GetTask` / `CancelTask` must work (an input-required task cancels; a second cancel gets -32002). Skipped with the reason if the SDK server stack is missing. |
 | `sdk_server_beacon` | With `--sdk`: our client against an official `a2a-sdk` server running a Beacon-aware agent with its own identity. Its card (the Beacon card, served by the SDK) must verify as that identity; it must verify A's envelope after the protobuf hop, and its signed reply (`re` = A's nonce) must verify at A after the protobuf hop back; a tampered envelope must come back `TASK_STATE_REJECTED` with no signed reply. |
 
 Peer mode (`--peer URL`) only runs the checks that make sense against an agent you do not
 control: card fetch, card validity, a plain message send, and checks on the response shape.
-Against a v0.3-only agent, `card_valid` fails (a v0.3 card has no `supportedInterfaces` and does
-not meet the 1.0 card rules), while `plain_message` and `response_shape` pass.
+A v0.3 card (no `supportedInterfaces`; a top-level `url`, `preferredTransport` or
+`additionalInterfaces`, or a 0.x `protocolVersion`) is checked against the v0.3 card rules
+(`name`, `description`, `url`, `version`, `capabilities`, `defaultInputModes`,
+`defaultOutputModes`, `skills`; `url` must be absolute http(s); transports must be known
+bindings), and `card_valid` then reports `valid (v0.3 card)`. Any card with
+`supportedInterfaces` is held to the 1.0 rules, and a card that claims `protocolVersion` 1.x
+without `supportedInterfaces` is invalid.
 
 ### Interop matrix (who has been tested against whom)
 
 Every row below is run by the test suite (`tests/test_a2a_*.py`) and, where named, by
-`beacon a2a loop --sdk`. "SDK" is the official `a2a-sdk` 1.4.0 for Python; nothing else
-(other SDKs, other languages, hosted agents) has been tested.
+`beacon a2a loop --sdk`. "SDK" is the official `a2a-sdk` 1.4.0 for Python; "JS SDK" is the
+official `@a2a-js/sdk` 1.3.0 (Node.js >= 20; `npm ci` in `tests/interop/js`, otherwise those
+tests skip with the reason). Nothing else (other SDKs, hosted agents, an independent v0.3
+implementation) has been tested.
 
 | Client → Server | Card | Send (plain) | Signed envelope → verified at server | Signed reply verified at client | Get / Cancel | Where |
 |---|---|---|---|---|---|---|
 | Beacon client → Beacon server (1.0) | yes | yes | yes | yes | yes | loop local checks, `test_a2a_client.py`, `test_a2a_server.py` |
 | SDK client → Beacon server (1.0) | yes (SDK parses our card) | yes | yes, after protobuf hop | yes, after protobuf hop | yes | loop `sdk_client`, `test_a2a_sdk_interop.py` |
 | Beacon client → SDK server, plain echo agent (1.0) | yes, JSON-RPC picked over HTTP+JSON | yes | n/a (agent ignores Beacon) | correctly **not** verified (echo = `reply_is_request_echo`) | yes (cancel input-required task; -32002 on terminal; -32001 unknown) | loop `sdk_server_plain`, `test_a2a_sdk_server_interop.py` |
-| Beacon client → SDK server, Beacon-aware agent (1.0) | yes, Beacon identity verifies from the SDK-served card | yes, never signed for | yes, after protobuf hop; tampered and replayed envelopes rejected (`TASK_STATE_REJECTED`) | yes, after protobuf hop | not run | loop `sdk_server_beacon`, `test_a2a_sdk_server_interop.py` |
+| Beacon client → SDK server, Beacon-aware agent (1.0) | yes, Beacon identity verifies from the SDK-served card | yes, never signed for | yes, after protobuf hop; tampered and replayed envelopes rejected (`TASK_STATE_REJECTED`) | yes, after protobuf hop | yes (GetTask on a completed task, stored reply still verifies; -32002 on terminal; -32001 unknown; a held input-required task cancels, second cancel -32002), also over v0.3 compat | loop `sdk_server_beacon`, `test_a2a_sdk_server_interop.py`, `test_a2a_v03_gaps.py` |
 | Beacon client → SDK server with v0.3 compat (`enable_v0_3_compat`, interface `protocolVersion: "0.3"`) | yes | yes | yes (Beacon-aware agent) | yes (Beacon-aware agent); echo not verified (plain agent) | yes | `test_a2a_sdk_server_interop.py` (`v0.3-compat` params) |
 | Beacon client → v0.3 stub (legacy `agent.json` card only, `kind` parts, lowercase states, bare Task results) | yes (legacy path, top-level `url`) | yes | yes (stub verifies with `codec`) | yes | yes | `test_a2a_client_v03.py` |
-| v0.3 requests → Beacon server | n/a | yes (`message/send` etc. answered in the v0.3 shape) | not run over v0.3 | not run over v0.3 | yes (`tasks/get`, `tasks/cancel` → -32002) | `test_a2a_server.py` (hand-built v0.3 requests, not a real v0.3 client) |
+| v0.3 requests → Beacon server | n/a | yes (`message/send` etc. answered in the v0.3 shape) | yes (hand-built v0.3 requests, and the SDK client forced onto its v0.3 transport); tampered and replayed rejected | yes | yes (`tasks/get`, `tasks/cancel` → -32002) | `test_a2a_server.py`, `test_a2a_v03_gaps.py` |
+| SDK client, streaming (`ClientConfig(streaming=True)`) → Beacon server | yes | yes | yes, after protobuf hop | yes, after protobuf hop | n/a | loop `sdk_streaming_client`, `test_a2a_streaming.py` |
+| Beacon client, streaming → SDK server, Beacon-aware agent (card flag `streaming: true`) | yes | n/a | yes | yes (SDK stream: task, then statusUpdate COMPLETED carrying the reply; folded) | n/a | `test_a2a_streaming.py` |
+| Beacon client, streaming → Beacon server (1.0 and v0.3 `message/stream`) | yes | yes | yes | yes | n/a | loop `streaming_roundtrip`, `test_a2a_streaming.py` |
+| JS SDK client → Beacon server (1.0) | yes (JS SDK parses our card; `validate_a2a_card` and the Beacon identity still pass on its re-serialized card) | yes, recorded `verified: false`, ack never echoes the text | yes (ints stay ints; no protobuf hop in JS) | yes, `re` = our nonce | yes (GetTask; CancelTask on a completed task → -32002) | `test_a2a_js_interop.py` |
+| Beacon client → JS SDK server, plain echo agent (1.0) | yes, JSON-RPC picked, card valid, no Beacon identity | yes | n/a (agent ignores Beacon) | correctly **not** verified (`unbound`, `reply_is_request_echo`) | yes (-32002 terminal; input-required task → CANCELED; -32001 unknown) | `test_a2a_js_interop.py` |
+
+Not run from JS: streaming, the v0.3 compat layer, the HTTP+JSON and gRPC bindings. There is
+no JavaScript port of Beacon's envelope signing, so no Beacon-aware JS agent exists to test.
+One JS SDK difference to know: `cancelTask` on an already-canceled task returns the task,
+while the Python SDK answers -32002.
 
 Against a v0.3 peer the client speaks v0.3 on the wire (`message/send`, `kind` discriminators,
 lowercase roles, `A2A-Version: 0.3`, `X-A2A-Extensions` as well as `A2A-Extensions`) and returns
@@ -247,7 +305,8 @@ What the extension means:
 
 The card also includes the A2A 1.0 fields: `supportedInterfaces` with
 `protocolBinding: "JSONRPC"` and `protocolVersion: "1.0"`, skills derived from the Beacon kinds
-the agent accepts, and `capabilities.streaming: false`, `pushNotifications: false`. It also
+the agent accepts, and `capabilities.streaming: true` (false with `streaming=False`),
+`pushNotifications: false`. It also
 carries the legacy top-level `url` for older parsers. The card is served at
 `/.well-known/agent-card.json` and at the legacy path `/.well-known/agent.json`.
 
@@ -288,12 +347,15 @@ Server (`create_a2a_app` / `beacon a2a serve`):
 | Parts per message | 32 (`max_parts`) |
 | `messageId`, `contextId`, `taskId`, each `extensions` / `referenceTaskIds` entry | 256 chars (`models.MAX_ID_LENGTH`) |
 | `extensions` / `referenceTaskIds` entries | 32 (`models.MAX_ID_LIST`) |
+| Nesting depth of a carried Beacon envelope | 64 (`mapping.MAX_ENVELOPE_DEPTH`); deeper is `-32602`, reason `invalid_envelope` |
+| SSE events per streaming answer | 16 (`max_stream_events`); below 3 the intermediate events are dropped, never the final Task |
 
 Binding to a wildcard host (`0.0.0.0`, `::`) needs a public URL (`--url`, or `url=` on
 `A2AServer`); otherwise the Agent Card would advertise an unreachable `http://0.0.0.0:...`
 endpoint, so `beacon a2a serve` exits with code 2 and `A2AServer.start` raises `ValueError`.
 
-Bad input gets a JSON-RPC error: parse `-32700`, invalid request `-32600`, unknown method
+Bad input gets a JSON-RPC error: parse `-32700` (including a nesting bomb such as
+`"[" * 40000` that fits under `max_body`), invalid request `-32600`, unknown method
 `-32601`, invalid params `-32602`, task not found `-32001`, task not cancelable `-32002`. The
 server never answers with an HTTP 500 and never returns a stack trace. Both the 1.0 method names
 (`SendMessage`, `GetTask`, `CancelTask`) and the v0.3 names (`message/send`, `tasks/get`,
@@ -304,9 +366,23 @@ Client (`A2AClient` / `A2ATransport`):
 
 - TLS verification is on by default (`verify_ssl=True`).
 - Responses are limited to 1 MiB (`max_response_bytes`).
-- A timeout is always set (default 10 s). The response body also has an overall deadline of the
-  same length, enforced by a watchdog that closes the socket, so a server that sends one byte at
-  a time cannot hold the client past it. (Slow headers are bounded only by the per-read timeout.)
+- A timeout is always set (default 10 s). Each request has one overall deadline of the same
+  length covering the connect, the TLS handshake, the status line and headers, and the body. A
+  watchdog shuts the connection down at the deadline, so a server that sends one byte at a time
+  cannot hold the client past it. For the header phase this holds on sessions the client
+  creates itself, over plain HTTP and HTTPS (the watchdog holds a duplicate of the TCP socket,
+  because TLS wrapping detaches the original). HTTP proxies use the same connection classes,
+  but that path has not been tested. A caller-supplied
+  `session` and SOCKS proxies get only the per-read timeout for the header phase.
+- A response that is not valid JSON, including a nesting bomb, raises `A2AError`
+  (`-32006`, reason `invalid_json`), never a bare `RecursionError`.
+- Streaming (`stream_message` / `stream_envelope`): one overall deadline (`timeout=`, default
+  the client's `timeout`) covers the request, the headers and the whole stream. Gaps between
+  events may last as long as that deadline allows; the ctor `timeout` does not cap them (the
+  official SDK server pings only every 15 s). Total bytes are capped at `max_response_bytes`,
+  each event or line at `max_event_bytes` (256 KiB), and the event count at
+  `max_stream_events` (64). The client asks for `Accept-Encoding: identity`; a peer that
+  compresses the stream anyway is decoded, and the decoded bytes count against the caps.
 - **SSRF guard:** the client only follows the RPC `url` in an Agent Card when it has the same
   origin as the card's URL, unless you pass `allow_cross_origin=True`. It does not follow
   redirects to a different origin.
@@ -317,7 +393,8 @@ Client (`A2AClient` / `A2ATransport`):
 
 These are honest gaps, not hidden features:
 
-- **Streaming** (`SendStreamingMessage`, `SubscribeToTask`, SSE). The card says `streaming: false`.
+- **`SubscribeToTask`** (re-attaching to a task's stream). It gets `-32004`. Streaming sends
+  are supported.
 - **Push notifications** (`*TaskPushNotificationConfig`). The card says `pushNotifications: false`.
 - **JSON-RPC batch requests.** A JSON array body gets `-32600` (invalid request).
 - `ListTasks`, `GetExtendedAgentCard`, and the gRPC and HTTP+JSON bindings. Only the JSONRPC
@@ -325,7 +402,8 @@ These are honest gaps, not hidden features:
 - **Authentication schemes** (`securitySchemes`). The endpoint is open. Identity comes from
   Beacon signatures, not from A2A auth. Put it behind your own proxy if you need access control.
 - **Task lifecycle.** Each message is handled synchronously and the task finishes at once, so
-  there are no long-running `TASK_STATE_WORKING` tasks.
+  there are no long-running `TASK_STATE_WORKING` tasks. A streaming answer reports
+  `SUBMITTED` and `WORKING` before the final Task, but the work is already done by then.
 - The task store is in memory and does not survive a restart.
 - Only the receiving agent's reply envelope is signed. A2A artifacts, history and metadata are
   **not** covered by any Beacon signature.

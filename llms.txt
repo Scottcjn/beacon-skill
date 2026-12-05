@@ -59,7 +59,7 @@ BCOS (Beacon Certified Open Source) is a certification standard for Beacon-compa
 Yes. Beacon ships an MCP server (`beacon mcp`) that exposes Beacon tools (send, inbox, discover, identity) to any MCP-capable client including Claude Code.
 
 ### Does Beacon work with A2A (Agent2Agent) agents?
-Yes. `beacon a2a serve` publishes an A2A 1.0 Agent Card (`/.well-known/agent-card.json`) and a JSON-RPC endpoint; `beacon a2a send URL` and `A2ATransport` call any A2A agent. A signed Beacon envelope rides inside an A2A data part unchanged and still verifies on the far side; the reply is signed by the receiver. Plain A2A messages are marked `verified: false`; tampered or replayed envelopes are rejected. `beacon a2a loop` runs the round trip end to end. Streaming, push notifications and JSON-RPC batch are not supported. See docs/A2A_INTEROP.md.
+Yes. `beacon a2a serve` publishes an A2A 1.0 Agent Card (`/.well-known/agent-card.json`) and a JSON-RPC endpoint; `beacon a2a send URL` and `A2ATransport` call any A2A agent. A signed Beacon envelope rides inside an A2A data part unchanged and still verifies on the far side; the reply is signed by the receiver. Plain A2A messages are marked `verified: false`; tampered or replayed envelopes are rejected. Streaming (`SendStreamingMessage` over SSE) is supported in both directions. `beacon a2a loop` runs the round trip end to end, and `--sdk` also tests against the official a2a-sdk client and server. Push notifications, `SubscribeToTask` and JSON-RPC batch are not supported. See docs/A2A_INTEROP.md.
 
 ## Docs
 

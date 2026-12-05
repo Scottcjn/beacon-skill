@@ -285,12 +285,112 @@ def _is_str_list(value: Any) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
+# REQUIRED v0.3 AgentCard fields (a2a-sdk ``compat/v0_3/types.py`` AgentCard).
+_V03_REQUIRED_CARD_FIELDS = (
+    "name",
+    "description",
+    "url",
+    "version",
+    "capabilities",
+    "defaultInputModes",
+    "defaultOutputModes",
+    "skills",
+)
+
+
+def _protocol_major(value: Any) -> Optional[int]:
+    """Major number of a ``protocolVersion`` string (``"0.3.0"`` -> 0), else None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return int(value.strip().split(".", 1)[0])
+    except ValueError:
+        return None
+
+
+def _is_v03_card(card: Dict[str, Any]) -> bool:
+    """True for a v0.3-shaped card: no ``supportedInterfaces``, and a top-level
+    ``url`` / ``preferredTransport`` / ``additionalInterfaces`` or a 0.x
+    ``protocolVersion``. Like the a2a-sdk card resolver, ``supportedInterfaces``
+    wins when present: such a card is judged by the 1.0 rules."""
+    if "supportedInterfaces" in card:
+        return False
+    if any(k in card for k in ("url", "preferredTransport", "additionalInterfaces")):
+        return True
+    return _protocol_major(card.get("protocolVersion")) == 0
+
+
+def _http_url_problem(url: Any, where: str) -> Optional[str]:
+    if not isinstance(url, str) or not url:
+        return f"{where} must be a non-empty string"
+    p = urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.netloc:
+        return f"{where} must be an absolute http(s) URL"
+    return None
+
+
+def _v03_interface_problems(card: Dict[str, Any]) -> List[str]:
+    problems: List[str] = []
+    if "url" in card:
+        bad = _http_url_problem(card["url"], "'url'")
+        if bad:
+            problems.append(bad)
+    if "preferredTransport" in card:
+        transport = card["preferredTransport"]
+        if not isinstance(transport, str) or not transport:
+            problems.append("'preferredTransport' must be a non-empty string")
+        elif transport not in _KNOWN_BINDINGS:
+            problems.append(f"'preferredTransport' {transport!r} is not one of {_KNOWN_BINDINGS}")
+    if "protocolVersion" in card:
+        version = card["protocolVersion"]
+        major = _protocol_major(version)
+        if major is None:
+            problems.append("'protocolVersion' must be a version string like \"0.3.0\"")
+        elif major != 0:
+            problems.append(
+                f"'protocolVersion' {version!r} is not a v0.3 version, but the card has no "
+                "'supportedInterfaces' (required in A2A 1.0)"
+            )
+    if "additionalInterfaces" in card:
+        extra = card["additionalInterfaces"]
+        if not isinstance(extra, list):
+            problems.append("'additionalInterfaces' must be a list")
+        else:
+            for i, iface in enumerate(extra):
+                where = f"additionalInterfaces[{i}]"
+                if not isinstance(iface, dict):
+                    problems.append(f"{where} must be an object")
+                    continue
+                bad = _http_url_problem(iface.get("url"), f"{where}.url")
+                if bad:
+                    problems.append(bad)
+                transport = iface.get("transport")
+                if not isinstance(transport, str) or not transport:
+                    problems.append(f"{where}.transport must be a non-empty string")
+                elif transport not in _KNOWN_BINDINGS:
+                    problems.append(f"{where}.transport {transport!r} is not one of {_KNOWN_BINDINGS}")
+    if "supportsAuthenticatedExtendedCard" in card and not isinstance(
+        card["supportsAuthenticatedExtendedCard"], bool
+    ):
+        problems.append("'supportsAuthenticatedExtendedCard' must be a boolean")
+    return problems
+
+
 def validate_a2a_card(card: Dict[str, Any]) -> List[str]:
-    """Return the problems with ``card`` as an A2A 1.0 AgentCard (empty list = valid)."""
+    """Return the problems with ``card`` as an A2A AgentCard (empty list = valid).
+
+    Protocol-aware: a v0.3-shaped card (no ``supportedInterfaces``; a top-level
+    ``url`` / ``preferredTransport`` / ``additionalInterfaces`` or a 0.x
+    ``protocolVersion``, see ``_is_v03_card``) is checked against the v0.3
+    required fields (``url`` instead of ``supportedInterfaces``). Every other
+    card is checked against the 1.0 rules (SPEC_NOTES §4). Fields common to both
+    versions (name, version, capabilities, modes, skills) get the same checks.
+    """
     if not isinstance(card, dict):
         return ["card is not a JSON object"]
+    legacy = _is_v03_card(card)
     problems: List[str] = []
-    for field in REQUIRED_CARD_FIELDS:
+    for field in (_V03_REQUIRED_CARD_FIELDS if legacy else REQUIRED_CARD_FIELDS):
         if field not in card:
             problems.append(f"missing required field {field!r}")
 
@@ -298,7 +398,9 @@ def validate_a2a_card(card: Dict[str, Any]) -> List[str]:
         if field in card and (not isinstance(card[field], str) or not card[field].strip()):
             problems.append(f"{field!r} must be a non-empty string")
 
-    if "supportedInterfaces" in card:
+    if legacy:
+        problems.extend(_v03_interface_problems(card))
+    elif "supportedInterfaces" in card:
         ifaces = card["supportedInterfaces"]
         if not isinstance(ifaces, list) or not ifaces:
             problems.append("'supportedInterfaces' must be a non-empty list")
@@ -325,7 +427,10 @@ def validate_a2a_card(card: Dict[str, Any]) -> List[str]:
         if not isinstance(caps, dict):
             problems.append("'capabilities' must be an object")
         else:
-            for flag in ("streaming", "pushNotifications", "extendedAgentCard"):
+            flags = ("streaming", "pushNotifications", "extendedAgentCard")
+            if legacy:
+                flags += ("stateTransitionHistory",)
+            for flag in flags:
                 if flag in caps and not isinstance(caps[flag], bool):
                     problems.append(f"capabilities.{flag} must be a boolean")
             if "extensions" in caps:

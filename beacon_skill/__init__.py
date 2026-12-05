@@ -121,7 +121,7 @@ __all__ = [
     "x402_bp",
 ]
 
-__version__ = "2.17.0"
+__version__ = "2.18.0"
 
 # Lazy imports — only resolve when accessed.
 from .identity import AgentIdentity  # noqa: E402, F401
