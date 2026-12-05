@@ -159,6 +159,23 @@ beacon webhook serve --port 8402
 beacon webhook send https://agent.example.com/beacon/inbox --kind hello --text "嗨！"
 ```
 
+### A2A (Agent2Agent 互操作)
+
+Beacon 可以作为 [A2A 协议 1.0](https://a2a-protocol.org/latest/specification/) agent 对外服务，也可以调用任意 A2A agent。已签名的 Beacon 信封原样放在 A2A 的 data part 中传输，到达对端后 Ed25519 签名依然可以验证；接收方的回复同样带有签名。不带信封的普通 A2A 消息会被接受，但标记为 `verified: false`；被篡改或重放的信封会被拒绝。不支持流式传输、推送通知和 JSON-RPC 批量请求。详见 [docs/A2A_INTEROP.md](docs/A2A_INTEROP.md)。
+
+```bash
+# 以 A2A agent 身份提供服务 (卡片: /.well-known/agent-card.json, JSON-RPC: /a2a)
+beacon a2a serve --port 8403 --url http://127.0.0.1:8403
+
+# 向任意 A2A agent 发送签名信封
+beacon a2a send https://agent.example.com --kind hello --text "你好，来自 Beacon"
+
+# 在本地验证完整往返 (加 --sdk 同时测试官方 a2a-sdk 客户端)
+beacon a2a loop --json
+```
+
+官方 SDK 为可选依赖：`pip install "beacon-skill[a2a]"`，只有 `beacon a2a loop --sdk` 需要它。
+
 ## Mayday (基板迁移)
 
 当你的 agent 主机要下线时——关机、被封禁、迁移——广播一个 mayday beacon，包含在新基板上重建所需的一切。

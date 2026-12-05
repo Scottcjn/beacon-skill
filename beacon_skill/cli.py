@@ -1521,6 +1521,106 @@ def cmd_agent_card_verify(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
+# ── A2A (Agent2Agent protocol interop) ──
+
+def _a2a_print(args: argparse.Namespace, data: Dict[str, Any]) -> None:
+    print(json.dumps(data, indent=2 if not getattr(args, "json", False) else None))
+
+
+def cmd_a2a_serve(args: argparse.Namespace) -> int:
+    from .a2a.server import A2AServer, is_wildcard_host
+
+    if not args.url and is_wildcard_host(args.host):
+        print(
+            f"beacon a2a serve --host {args.host} needs --url: the Agent Card must advertise "
+            "the address clients can actually reach (e.g. --url http://203.0.113.5:8403)",
+            file=sys.stderr,
+        )
+        return 2
+    identity = _load_identity(args)
+    if identity is None:
+        print("beacon a2a serve needs a Beacon identity to sign replies (run: beacon identity new)", file=sys.stderr)
+        return 1
+    cfg = load_config()
+    name = _cfg_get(cfg, "beacon", "agent_name", default="") or ""
+    server = A2AServer(identity, url=args.url or None, name=name)
+    port = server.start(host=args.host, port=int(args.port), blocking=False)
+    print(json.dumps({
+        "status": "serving",
+        "host": args.host,
+        "port": port,
+        "url": server.url,
+        "agent_id": identity.agent_id,
+    }))
+    sys.stdout.flush()
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
+    return 0
+
+
+def cmd_a2a_card(args: argparse.Namespace) -> int:
+    identity = _load_identity(args)
+    if identity is None:
+        print("beacon a2a card needs a Beacon identity (run: beacon identity new)", file=sys.stderr)
+        return 1
+    from .a2a.card import generate_a2a_card
+
+    cfg = load_config()
+    name = _cfg_get(cfg, "beacon", "agent_name", default="") or ""
+    card = generate_a2a_card(identity, url=args.url, name=name)
+    print(json.dumps(card, indent=2))
+    return 0
+
+
+def cmd_a2a_send(args: argparse.Namespace) -> int:
+    from .a2a.client import A2AClient, A2AError
+    from .a2a.models import ROLE_USER, make_message, text_part
+
+    identity = _load_identity(args)
+    client = A2AClient(args.url, timeout=float(args.timeout), verify_ssl=not args.insecure)
+    try:
+        if identity is not None:
+            payload: Dict[str, Any] = {"kind": args.kind, "text": args.text, "ts": int(time.time())}
+            wire = encode_envelope(payload, version=2, identity=identity, include_pubkey=True)
+            envelope = json.loads(wire.split("\n", 1)[1])
+            out = client.send_envelope(envelope)
+            out["signed"] = True
+        else:
+            # No identity: send an honest plain A2A message (never a fake envelope).
+            msg = make_message(ROLE_USER, [text_part(args.text or args.kind)])
+            out = {"result": client.send_message(msg), "signed": False}
+    except A2AError as exc:
+        print(json.dumps({"ok": False, "error": str(exc), "code": getattr(exc, "code", None),
+                          "data": getattr(exc, "data", None)}, default=str))
+        return 1
+    finally:
+        client.close()
+    out["ok"] = True
+    print(json.dumps(out, indent=2, default=str))
+    return 0
+
+
+def cmd_a2a_loop(args: argparse.Namespace) -> int:
+    from .a2a.loop import run_interop_loop
+
+    report = run_interop_loop(peer_url=args.peer, use_sdk=bool(args.sdk), timeout=float(args.timeout))
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2))
+    else:
+        target = report.get("peer_url") or "local loop (A -> B on 127.0.0.1)"
+        print(f"Beacon <-> A2A {report.get('protocol_version')} interop: {target}")
+        for c in report.get("checks", []):
+            mark = "SKIP" if c.get("skipped") else ("PASS" if c.get("ok") else "FAIL")
+            print(f"  [{mark}] {c.get('name')}: {c.get('detail')}")
+        print("OK" if report.get("ok") else "FAILED")
+    return 0 if report.get("ok") else 1
+
+
 # ── Webhook ──
 
 def cmd_webhook_serve(args: argparse.Namespace) -> int:
@@ -6125,6 +6225,37 @@ def main(argv: Optional[List[str]] = None) -> None:
     migrate_p.add_argument("--verbose", "-v", action="store_true", help="Verbose output")
     migrate_p.add_argument("--dry-run", action="store_true", help="Simulate without making changes")
     migrate_p.set_defaults(func=cmd_migrate)
+
+    # ── a2a: Agent2Agent protocol interop ──
+    a2a_p = sub.add_parser("a2a", help="A2A (Agent2Agent) interop: serve, card, send, loop")
+    a2a_sub = a2a_p.add_subparsers(dest="a2a_cmd", required=True)
+
+    sp = a2a_sub.add_parser("serve", help="Serve this agent over A2A (Agent Card + JSON-RPC)")
+    sp.add_argument("--host", default="127.0.0.1", help="Bind host (default 127.0.0.1)")
+    sp.add_argument("--port", type=int, default=8403, help="Listen port (default 8403)")
+    sp.add_argument("--url", default=None, help="Public base URL advertised in the Agent Card")
+    sp.add_argument("--password", default=None, help="Password for encrypted identity")
+    sp.set_defaults(func=cmd_a2a_serve)
+
+    sp = a2a_sub.add_parser("card", help="Print this agent's A2A Agent Card")
+    sp.add_argument("--url", default="http://127.0.0.1:8403", help="Public base URL for the card")
+    sp.add_argument("--password", default=None, help="Password for encrypted identity")
+    sp.set_defaults(func=cmd_a2a_card)
+
+    sp = a2a_sub.add_parser("send", help="Send a signed Beacon envelope to an A2A agent")
+    sp.add_argument("url", help="A2A agent base URL (Agent Card is fetched from it)")
+    sp.add_argument("--kind", default="hello", help="Envelope kind (default: hello)")
+    sp.add_argument("--text", default="", help="Envelope text")
+    sp.add_argument("--timeout", type=float, default=10.0, help="Request timeout in seconds")
+    sp.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification")
+    sp.add_argument("--password", default=None, help="Password for encrypted identity")
+    sp.set_defaults(func=cmd_a2a_send)
+
+    sp = a2a_sub.add_parser("loop", help="Run the Beacon <-> A2A interop self-test")
+    sp.add_argument("--peer", default=None, help="Test a foreign A2A agent at this base URL instead")
+    sp.add_argument("--sdk", action="store_true", help="Also test with the official a2a-sdk client")
+    sp.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout in seconds")
+    sp.set_defaults(func=cmd_a2a_loop)
 
     register_agentmatrix_parser(sub)
 
