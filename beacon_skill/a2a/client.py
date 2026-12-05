@@ -45,12 +45,17 @@ from .models import (
     ERR_INVALID_AGENT_RESPONSE,
     JSONRPC_VERSION,
     LEGACY_AGENT_CARD_PATHS,
+    LEGACY_EXTENSIONS_HEADER,
     LEGACY_METHOD_ALIASES,
     LEGACY_PROTOCOL_VERSION,
+    LEGACY_ROLES,
+    LEGACY_TASK_STATES,
     METHOD_CANCEL_TASK,
     METHOD_GET_TASK,
     METHOD_SEND,
     PROTOCOL_BINDING_JSONRPC,
+    A2AValidationError,
+    _normalize_part,
     new_id,
 )
 
@@ -171,6 +176,76 @@ def _to_v03_message(message: Dict[str, Any]) -> Dict[str, Any]:
     parts = out.get("parts")
     if isinstance(parts, list):
         out["parts"] = [_to_v03_part(p) if isinstance(p, dict) else p for p in parts]
+    return out
+
+
+# ── v0.3 inbound shape -> 1.0 ──
+
+
+def _from_v03_part(part: Any) -> Any:
+    if not isinstance(part, dict) or "kind" not in part:
+        return part
+    try:
+        return _normalize_part(part, 0)  # data objects are carried over untouched
+    except A2AValidationError:
+        return dict(part)  # unknown kind: leave it for the caller to judge
+
+
+def _from_v03_parts(container: Dict[str, Any]) -> None:
+    parts = container.get("parts")
+    if isinstance(parts, list):
+        container["parts"] = [_from_v03_part(p) for p in parts]
+
+
+def _from_v03_message(msg: Any) -> Any:
+    if not isinstance(msg, dict):
+        return msg
+    out = dict(msg)
+    if out.get("kind") == "message":
+        del out["kind"]
+    role = out.get("role")
+    if isinstance(role, str) and role.lower() in LEGACY_ROLES:
+        out["role"] = LEGACY_ROLES[role.lower()]
+    _from_v03_parts(out)
+    return out
+
+
+def _from_v03_result(obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Render a v0.3 Task or Message in the 1.0 shape.
+
+    Drops the ``kind`` discriminators, maps lowercase roles and task states
+    (``"agent"``, ``"completed"``) to ``ROLE_*`` / ``TASK_STATE_*`` and v0.3
+    parts to 1.0 parts. A state with no 1.0 equivalent (v0.3 ``"unknown"``)
+    is left as received. Data-part payloads are never modified, so a Beacon
+    envelope inside still verifies byte for byte.
+    """
+    if "status" not in obj:
+        return _from_v03_message(obj)
+    out = dict(obj)
+    if out.get("kind") == "task":
+        del out["kind"]
+    status = out.get("status")
+    if isinstance(status, dict):
+        status = dict(status)
+        state = status.get("state")
+        if isinstance(state, str) and state.lower() in LEGACY_TASK_STATES:
+            status["state"] = LEGACY_TASK_STATES[state.lower()]
+        if "message" in status:
+            status["message"] = _from_v03_message(status["message"])
+        out["status"] = status
+    history = out.get("history")
+    if isinstance(history, list):
+        out["history"] = [_from_v03_message(m) for m in history]
+    artifacts = out.get("artifacts")
+    if isinstance(artifacts, list):
+        arts: List[Any] = []
+        for art in artifacts:
+            if isinstance(art, dict):
+                art = dict(art)
+                art.pop("kind", None)
+                _from_v03_parts(art)
+            arts.append(art)
+        out["artifacts"] = arts
     return out
 
 
@@ -488,6 +563,13 @@ class A2AClient:
         req_id = new_id()
         payload = {"jsonrpc": JSONRPC_VERSION, "id": req_id, "method": wire_method, "params": params}
         headers = self._headers(extensions)
+        if self._legacy:
+            # A v0.3 handler checks A2A-Version against 0.3 (a missing header
+            # also means 0.3); announcing 1.0 while calling ``message/send``
+            # gets -32009 / "version not supported" from the official SDK.
+            headers[A2A_VERSION_HEADER] = LEGACY_PROTOCOL_VERSION
+            if A2A_EXTENSIONS_HEADER in headers:
+                headers[LEGACY_EXTENSIONS_HEADER] = headers[A2A_EXTENSIONS_HEADER]
         headers["Content-Type"] = "application/json"
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         status, _final, content = self._request("POST", url, body=body, headers=headers)
@@ -570,7 +652,9 @@ class A2AClient:
         """``SendMessage``: return the Task or Message the agent answered with.
 
         Unwraps the 1.0 ``{"task": ...}`` / ``{"message": ...}`` result; a
-        bare Task/Message (v0.3 servers, lenient 1.0 servers) is returned as is.
+        bare Task/Message (v0.3 servers, lenient 1.0 servers) is accepted too.
+        A v0.3 peer's answer is returned in the 1.0 shape (see
+        ``_from_v03_result``), so callers see one shape whatever the peer speaks.
         """
         if not isinstance(message, dict):
             raise TypeError(f"message must be a dict, got {type(message).__name__}")
@@ -579,33 +663,40 @@ class A2AClient:
         if not self._legacy:
             params["configuration"] = {}
         result = self._require_object(self._call(METHOD_SEND, params, extensions=extensions), METHOD_SEND)
+        found: Optional[Dict[str, Any]] = None
         for key in ("task", "message"):
             inner = result.get(key)
             if isinstance(inner, dict) and len(result) == 1:
-                return inner
-        if "status" in result and "id" in result:
-            return result  # bare Task
-        if "messageId" in result and "parts" in result:
-            return result  # bare Message
-        raise A2AError(
-            "SendMessage result is neither a Task nor a Message",
-            code=ERR_INVALID_AGENT_RESPONSE,
-            data={"keys": sorted(result)[:20]},
-        )
+                found = inner
+                break
+        if found is None and (
+            ("status" in result and "id" in result)  # bare Task
+            or ("messageId" in result and "parts" in result)  # bare Message
+        ):
+            found = result
+        if found is None:
+            raise A2AError(
+                "SendMessage result is neither a Task nor a Message",
+                code=ERR_INVALID_AGENT_RESPONSE,
+                data={"keys": sorted(result)[:20]},
+            )
+        return _from_v03_result(found) if self._legacy else found
 
     def get_task(self, task_id: str) -> Dict[str, Any]:
-        """``GetTask``: return the Task."""
+        """``GetTask``: return the Task (1.0 shape, also from a v0.3 peer)."""
         if not isinstance(task_id, str) or not task_id:
             raise ValueError("task_id must be a non-empty string")
-        return self._require_object(self._call(METHOD_GET_TASK, {"id": task_id}), METHOD_GET_TASK)
+        task = self._require_object(self._call(METHOD_GET_TASK, {"id": task_id}), METHOD_GET_TASK)
+        return _from_v03_result(task) if self._legacy else task
 
     def cancel_task(self, task_id: str) -> Dict[str, Any]:
         """``CancelTask``: return the Task (raises A2AError -32002 if not cancelable)."""
         if not isinstance(task_id, str) or not task_id:
             raise ValueError("task_id must be a non-empty string")
-        return self._require_object(
+        task = self._require_object(
             self._call(METHOD_CANCEL_TASK, {"id": task_id}), METHOD_CANCEL_TASK
         )
+        return _from_v03_result(task) if self._legacy else task
 
     def send_envelope(
         self, envelope: Dict[str, Any], *, known_keys: Optional[Dict[str, Any]] = None

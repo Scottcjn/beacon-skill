@@ -150,3 +150,16 @@ def test_replay_check_fails_when_replay_protection_is_off_and_send_errors(fake_h
     assert check["ok"] is False, check
     assert report["ok"] is False
     assert _by_name(report)["signed_roundtrip"]["ok"] is True
+
+
+def test_sdk_server_checks_skipped_when_sdk_server_missing(fake_home, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "a2a.server.routes", None)
+    report = run_interop_loop(use_sdk=True, timeout=10.0)
+    checks = _by_name(report)
+    for name in ("sdk_server_plain", "sdk_server_beacon"):
+        assert checks[name]["skipped"] is True and checks[name]["ok"] is False, checks[name]
+        assert "a2a-sdk" in checks[name]["detail"]
+    assert set(checks) >= LOCAL_CHECKS
+    assert list(fake_home.iterdir()) == []

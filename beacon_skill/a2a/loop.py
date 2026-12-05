@@ -5,7 +5,11 @@
 * **Local mode** (no ``peer_url``): two fresh in-memory identities, A (caller)
   and B (server). B serves A2A on ``127.0.0.1:<ephemeral>``; A talks to it with
   :class:`A2AClient` (and, with ``use_sdk=True``, with the official
-  ``a2a-sdk`` client). All Beacon state (inbox, nonce cache, known keys) is
+  ``a2a-sdk`` client). With ``use_sdk=True`` the reverse direction runs too:
+  the Beacon client against two official ``a2a-sdk`` *servers*
+  (``sdk_server_plain``: an echo agent with no Beacon awareness;
+  ``sdk_server_beacon``: an SDK agent that verifies and signs Beacon
+  envelopes), see :mod:`beacon_skill.a2a.sdk_peer`. All Beacon state (inbox, nonce cache, known keys) is
   redirected to a temporary directory for the duration of the run, so
   ``~/.beacon`` is never read or written.
 * **Peer mode** (``peer_url`` given): talks to a foreign A2A agent. Only
@@ -37,7 +41,9 @@ from .models import (
     ERR_INVALID_PARAMS,
     ERR_TASK_NOT_CANCELABLE,
     ROLE_USER,
+    TASK_STATE_CANCELED,
     TASK_STATE_COMPLETED,
+    TASK_STATE_REJECTED,
     TASK_STATES,
     make_message,
     text_part,
@@ -393,8 +399,93 @@ def _local_checks(checks: _Checks, *, use_sdk: bool, timeout: float) -> None:
                     return True, "a2a-sdk client -> B verified; B reply verified after protobuf hop"
 
                 checks.run("sdk_client", sdk_client)
+
+            _sdk_server_checks(checks, ident_a, timeout=timeout)
     finally:
         server.stop()
+
+
+def _sdk_server_checks(checks: _Checks, ident_a: Any, *, timeout: float) -> None:
+    """Beacon A2AClient -> official a2a-sdk *server* (see ``sdk_peer``)."""
+    from .card import verify_a2a_card_beacon
+    from .client import A2AClient, A2AError
+    from .sdk_peer import HOLD_TEXT, SDKPeer, sdk_server_available
+
+    available, reason = sdk_server_available()
+    if not available:
+        checks.skip("sdk_server_plain", reason)
+        checks.skip("sdk_server_beacon", reason)
+        return
+
+    def sdk_server_plain() -> Tuple[bool, str]:
+        with SDKPeer("plain") as peer:
+            client = A2AClient(peer.url, timeout=timeout)
+            problems: List[str] = []
+            client.get_card()
+            if client.rpc_url != peer.rpc_url:
+                problems.append("picked %s, expected the JSONRPC interface %s" % (client.rpc_url, peer.rpc_url))
+            res = client.send_envelope(signed_envelope(ident_a, "hello", "hello, plain a2a-sdk agent"))
+            kind, task = _unwrap(res.get("result"))
+            if kind != "task" or task is None or _task_state(task) != TASK_STATE_COMPLETED:
+                return False, "expected a completed Task, got %s %r" % (kind, task and _task_state(task))
+            # The echo agent reflects our own signed envelope: never a verified reply.
+            if res.get("reply_verified") is not False or res.get("reply_signature") != "unbound":
+                problems.append("echoed request reported as reply_verified=%r signature=%r" % (
+                    res.get("reply_verified"), res.get("reply_signature")))
+            got = client.get_task(task["id"])
+            if got.get("id") != task["id"] or _task_state(got) != TASK_STATE_COMPLETED:
+                problems.append("GetTask returned %r" % (_task_state(got),))
+            held = client.send_message(make_message(ROLE_USER, [text_part(HOLD_TEXT)]))
+            canceled = client.cancel_task(held["id"])
+            if _task_state(canceled) != TASK_STATE_CANCELED:
+                problems.append("CancelTask gave %r" % (_task_state(canceled),))
+            try:
+                client.cancel_task(held["id"])
+                problems.append("a canceled task was canceled again")
+            except A2AError as exc:
+                if exc.code != ERR_TASK_NOT_CANCELABLE:
+                    problems.append("second cancel code %r" % (exc.code,))
+            if problems:
+                return False, "; ".join(problems)
+            return True, ("card+JSONRPC pick ok; send -> %s, reply_verified=false (%s); "
+                          "get ok; cancel -> CANCELED, re-cancel -> %d" % (
+                              _task_state(task), res.get("reply_unbound_reason"), ERR_TASK_NOT_CANCELABLE))
+
+    def sdk_server_beacon() -> Tuple[bool, str]:
+        with SDKPeer("beacon") as peer:
+            ident_c = peer.identity
+            client = A2AClient(peer.url, timeout=timeout)
+            problems: List[str] = []
+            card = client.get_card()
+            card_id = verify_a2a_card_beacon(card, fetched_from=client.card_url)
+            if card_id != ident_c.agent_id:
+                problems.append("SDK-served card identity %r, expected %s" % (card_id, ident_c.agent_id))
+            env = signed_envelope(ident_a, "hello", "hello, Beacon-aware a2a-sdk agent")
+            res = client.send_envelope(env)
+            kind, task = _unwrap(res.get("result"))
+            if kind != "task" or task is None:
+                return False, "expected a Task, got %s" % kind
+            meta = _beacon_meta(task)
+            if meta.get("inbound_verified") is not True or meta.get("inbound_agent_id") != ident_a.agent_id:
+                problems.append("SDK agent did not verify A's envelope: %r" % (meta,))
+            if res.get("reply_verified") is not True or res.get("reply_agent_id") != ident_c.agent_id:
+                problems.append("reply not verified at A: signature=%r reason=%r agent=%r" % (
+                    res.get("reply_signature"), res.get("reply_unbound_reason"), res.get("reply_agent_id")))
+            bad = signed_envelope(ident_a, "hello", "original")
+            bad["text"] = "tampered"
+            res_bad = client.send_envelope(bad)
+            _, bad_task = _unwrap(res_bad.get("result"))
+            if bad_task is None or _task_state(bad_task) != TASK_STATE_REJECTED:
+                problems.append("tampered envelope not rejected: %r" % (bad_task and _task_state(bad_task),))
+            elif res_bad.get("reply_signature") != "absent":
+                problems.append("rejection carried a reply envelope")
+            if problems:
+                return False, "; ".join(problems)
+            return True, ("SDK agent %s verified A after protobuf hop; its signed reply verified at A; "
+                          "tampered -> TASK_STATE_REJECTED" % ident_c.agent_id)
+
+    checks.run("sdk_server_plain", sdk_server_plain)
+    checks.run("sdk_server_beacon", sdk_server_beacon)
 
 
 # ── Peer mode ───────────────────────────────────────────────────────────────

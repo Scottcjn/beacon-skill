@@ -18,8 +18,9 @@ For the current state of the protocol, see [README.md](README.md). For mechanism
   - **Trust:** plain A2A messages are recorded as `verified: false` and never re-signed. Envelopes that fail the signature check or the freshness/replay check are rejected.
   - **Bounds:** request body, task store and parts per message are limited. The client verifies TLS by default, caps response size, and has an SSRF guard (same-origin RPC URL only).
   - **Interop loop:** `beacon a2a loop [--peer URL] [--sdk] [--json]` runs the whole round trip and reports pass/fail per check.
+  - **Reverse SDK interop:** `beacon a2a loop --sdk` also points the Beacon client at official `a2a-sdk` *servers* (`sdk_server_plain`, `sdk_server_beacon`; harness in `beacon_skill.a2a.sdk_peer`): a Beacon-aware SDK agent's signed reply verifies after the protobuf hop both ways, and a plain echo agent's reflected envelope is correctly not counted as a reply. Against v0.3 peers the client now sends `A2A-Version: 0.3` (the SDK's v0.3 handler refused `1.0`) and returns results in the 1.0 shape. Interop matrix in [docs/A2A_INTEROP.md](docs/A2A_INTEROP.md).
   - **Not supported:** streaming, push notifications and JSON-RPC batch.
-- New optional `a2a` extra (`pip install "beacon-skill[a2a]"`) installs the official `a2a-sdk>=1.0`. It is only used by `beacon a2a loop --sdk` and optional tests; the A2A server and client themselves need no new dependencies.
+- New optional `a2a` extra (`pip install "beacon-skill[a2a]"`) installs the official `a2a-sdk[http-server]>=1.0` and `uvicorn`. They are only used by `beacon a2a loop --sdk` and optional tests; the A2A server and client themselves need no new dependencies.
 
 ### Security
 - `beacon init` no longer writes `"verify_ssl": false` into new configs; the template now matches the verified-TLS default. Existing configs that still carry `verify_ssl: false` get a one-time stderr warning at load (silenced by `BEACON_INSECURE_SKIP_TLS_VERIFY`; the opt-out itself is `"verify_ssl": false`). Complements [#925](https://github.com/Scottcjn/beacon-skill/pull/925) by @xxzzzzy, which flips the code default.

@@ -214,4 +214,22 @@ asyncio.run(main("http://127.0.0.1:PORT"))
 - [SPEC] says only that an "empty" `A2A-Version` means 0.3. Treating a *missing* header as 0.3 comes from the SDK, not from spec text.
 - I did not read spec Appendix A's full legacy method table. The legacy names above come from `compat/v0_3/types.py`.
 - `/.well-known/agent.json` as a legacy path is from v0.2.5. I did not confirm whether v0.3.0 also served it.
-- I did not test the SDK *server* (`a2a.server`) against a Beacon client. Only the SDK *client* against a stub was run.
+- SDK *server* vs Beacon client: **tested** (2026-12-05) with a2a-sdk 1.4.0, starlette 1.10.0, uvicorn 0.55.0.
+  `beacon_skill/a2a/sdk_peer.py` serves `DefaultRequestHandler` (= `DefaultRequestHandlerV2`) +
+  `InMemoryTaskStore` + `create_agent_card_routes` + `create_jsonrpc_routes` (plus `create_rest_routes`
+  under `/rest` for the plain agent) on Starlette/uvicorn. What ran ([RAN], `tests/test_a2a_sdk_server_interop.py`,
+  loop checks `sdk_server_plain` / `sdk_server_beacon`): card fetch and JSON-RPC interface pick; `SendMessage`
+  answered as `{"task": ...}`; `GetTask`; `CancelTask` on an input-required task (→ `TASK_STATE_CANCELED`),
+  on a terminal task (→ -32002) and `GetTask` on an unknown id (→ -32001); a Beacon-aware executor that
+  verifies the inbound envelope after the protobuf hop and returns a signed reply that verifies at the
+  Beacon client after the hop back (the reply's `ts` is a float on the wire; confirmed in a test); tampered
+  and replayed envelopes rejected with `TASK_STATE_REJECTED`. No change to the reply-binding or float
+  normalization rules was needed.
+- SDK findings from that run: an executor raising `InvalidParamsError` does reach the client as -32602, but
+  the SDK logs it as a consumer failure with tracebacks, so `sdk_peer` rejects with a `TASK_STATE_REJECTED`
+  task instead. With `enable_v0_3_compat=True`, legacy method names are routed to the v0.3 adapter, which
+  **requires `A2A-Version` major 0** (missing header = 0.3): a client that announces `1.0` while calling
+  `message/send` gets "A2A version '1.0' is not supported by this handler" (-32603). The Beacon client sent
+  `1.0` there until this run; it now sends `0.3` (and `X-A2A-Extensions`) to v0.3 interfaces.
+- v0.3 peers: tested only against a stub written from `compat/v0_3/types.py` shapes (`tests/test_a2a_client_v03.py`)
+  and the SDK's own v0.3 compat mode, not against an independent v0.3 implementation.

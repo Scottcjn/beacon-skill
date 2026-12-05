@@ -50,6 +50,7 @@ beacon_skill/a2a/client.py     client  A2A HTTP client
 beacon_skill/transports/a2a.py client  A2ATransport (Beacon transport shim)
 beacon_skill/transports/__init__.py client  add A2ATransport export only
 beacon_skill/a2a/loop.py       loop    the interop loop harness
+beacon_skill/a2a/sdk_peer.py   loop    official a2a-sdk server harness (lazy SDK imports; optional)
 beacon_skill/cli.py            loop    `beacon a2a {serve,card,send,loop}` subcommands only
 tests/test_a2a_*.py            tests
 docs/A2A_INTEROP.md, README.md, README_CN.md (A2A section only), SKILL.md, llms.txt,
@@ -148,7 +149,8 @@ Functions:
     and verifies at B, and B's signed reply verifies at A), `plain_a2a_message` (no envelope, gives
     verified=false and is still answered), `tampered_rejected`, `replay_rejected`,
     `get_task`, `cancel_terminal_rejected`, and `sdk_client` when use_sdk (the official a2a-sdk client
-    sends to our server; skipped with reason if not installed).
+    sends to our server; skipped with reason if not installed), plus `sdk_server_plain` / `sdk_server_beacon` when use_sdk (our client
+    against official a2a-sdk servers from `sdk_peer.py`; skipped with reason if the SDK server stack is missing).
   - peer mode: card_fetch / card_valid / plain message send / response-shape checks only.
   - returns `{"ok": bool, "protocol_version": ..., "checks": [{"name", "ok", "detail", "skipped"}]}`.
 - CLI: `beacon a2a loop [--peer URL] [--sdk] [--json]`, `beacon a2a serve [--host --port --url]`,

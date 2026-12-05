@@ -26,12 +26,16 @@ Nothing extra is needed:
 pip install beacon-skill
 ```
 
-The official A2A Python SDK is **optional**. Beacon only uses it for the `--sdk` check of the
+The official A2A Python SDK is **optional**. Beacon only uses it for the `--sdk` checks of the
 interop loop and for optional tests:
 
 ```bash
-pip install "beacon-skill[a2a]"     # adds a2a-sdk>=1.0
+pip install "beacon-skill[a2a]"     # adds a2a-sdk[http-server]>=1.0 and uvicorn
 ```
+
+`uvicorn` and the SDK's `http-server` extra (Starlette) are needed only to run an official SDK
+*server* in-process (`beacon_skill.a2a.sdk_peer`, used by `sdk_server_plain` /
+`sdk_server_beacon`).
 
 ## Quick start
 
@@ -87,9 +91,35 @@ random port, then runs these checks:
 | `get_task` | `GetTask` returns the stored task |
 | `cancel_terminal_rejected` | Canceling a completed task returns `TaskNotCancelable` (-32002) |
 | `sdk_client` | With `--sdk`: the official `a2a-sdk` client fetches the card and sends a signed envelope to our server. If the SDK is not installed, this check is skipped and the reason is reported. |
+| `sdk_server_plain` | With `--sdk`: our client against an official `a2a-sdk` **server** running a plain echo agent with no Beacon awareness. The client must pick the JSON-RPC interface from the SDK-served card (an HTTP+JSON interface is listed first), get a completed task, report `reply_verified: false` (the echo carries our own envelope back, which is `unbound` / `reply_is_request_echo`), and `GetTask` / `CancelTask` must work (an input-required task cancels; a second cancel gets -32002). Skipped with the reason if the SDK server stack is missing. |
+| `sdk_server_beacon` | With `--sdk`: our client against an official `a2a-sdk` server running a Beacon-aware agent with its own identity. Its card (the Beacon card, served by the SDK) must verify as that identity; it must verify A's envelope after the protobuf hop, and its signed reply (`re` = A's nonce) must verify at A after the protobuf hop back; a tampered envelope must come back `TASK_STATE_REJECTED` with no signed reply. |
 
 Peer mode (`--peer URL`) only runs the checks that make sense against an agent you do not
 control: card fetch, card validity, a plain message send, and checks on the response shape.
+Against a v0.3-only agent, `card_valid` fails (a v0.3 card has no `supportedInterfaces` and does
+not meet the 1.0 card rules), while `plain_message` and `response_shape` pass.
+
+### Interop matrix (who has been tested against whom)
+
+Every row below is run by the test suite (`tests/test_a2a_*.py`) and, where named, by
+`beacon a2a loop --sdk`. "SDK" is the official `a2a-sdk` 1.4.0 for Python; nothing else
+(other SDKs, other languages, hosted agents) has been tested.
+
+| Client → Server | Card | Send (plain) | Signed envelope → verified at server | Signed reply verified at client | Get / Cancel | Where |
+|---|---|---|---|---|---|---|
+| Beacon client → Beacon server (1.0) | yes | yes | yes | yes | yes | loop local checks, `test_a2a_client.py`, `test_a2a_server.py` |
+| SDK client → Beacon server (1.0) | yes (SDK parses our card) | yes | yes, after protobuf hop | yes, after protobuf hop | yes | loop `sdk_client`, `test_a2a_sdk_interop.py` |
+| Beacon client → SDK server, plain echo agent (1.0) | yes, JSON-RPC picked over HTTP+JSON | yes | n/a (agent ignores Beacon) | correctly **not** verified (echo = `reply_is_request_echo`) | yes (cancel input-required task; -32002 on terminal; -32001 unknown) | loop `sdk_server_plain`, `test_a2a_sdk_server_interop.py` |
+| Beacon client → SDK server, Beacon-aware agent (1.0) | yes, Beacon identity verifies from the SDK-served card | yes, never signed for | yes, after protobuf hop; tampered and replayed envelopes rejected (`TASK_STATE_REJECTED`) | yes, after protobuf hop | not run | loop `sdk_server_beacon`, `test_a2a_sdk_server_interop.py` |
+| Beacon client → SDK server with v0.3 compat (`enable_v0_3_compat`, interface `protocolVersion: "0.3"`) | yes | yes | yes (Beacon-aware agent) | yes (Beacon-aware agent); echo not verified (plain agent) | yes | `test_a2a_sdk_server_interop.py` (`v0.3-compat` params) |
+| Beacon client → v0.3 stub (legacy `agent.json` card only, `kind` parts, lowercase states, bare Task results) | yes (legacy path, top-level `url`) | yes | yes (stub verifies with `codec`) | yes | yes | `test_a2a_client_v03.py` |
+| v0.3 requests → Beacon server | n/a | yes (`message/send` etc. answered in the v0.3 shape) | not run over v0.3 | not run over v0.3 | yes (`tasks/get`, `tasks/cancel` → -32002) | `test_a2a_server.py` (hand-built v0.3 requests, not a real v0.3 client) |
+
+Against a v0.3 peer the client speaks v0.3 on the wire (`message/send`, `kind` discriminators,
+lowercase roles, `A2A-Version: 0.3`, `X-A2A-Extensions` as well as `A2A-Extensions`) and returns
+results in the 1.0 shape (`TASK_STATE_*`, `ROLE_*`, no `kind`). Data parts are passed through
+untouched, so Beacon envelopes in them still verify. A v0.3 state with no 1.0 equivalent
+(`"unknown"`) is returned as received.
 
 ## Wire mapping: a Beacon envelope inside an A2A Message
 
@@ -280,7 +310,8 @@ Client (`A2AClient` / `A2ATransport`):
 - **SSRF guard:** the client only follows the RPC `url` in an Agent Card when it has the same
   origin as the card's URL, unless you pass `allow_cross_origin=True`. It does not follow
   redirects to a different origin.
-- It sends `A2A-Version: 1.0`.
+- It sends `A2A-Version: 1.0` (`0.3` when the peer only offers a v0.3 JSON-RPC interface; the
+  official SDK's v0.3 handler refuses `1.0` there).
 
 ## Not supported (yet)
 
