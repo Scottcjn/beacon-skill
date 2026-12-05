@@ -693,9 +693,21 @@ def test_deeply_nested_envelope_is_invalid_params(depth, signed, caplog):
     deep = '{"a":' * depth + "1.0" + "}" * depth
     msg_json = json.dumps(envelope_to_message(env)).replace('"@@"', deep)
     assert depth + 1 > MAX_ENVELOPE_DEPTH
-    body = _assert_well_formed(c.post(RPC, data=_send_raw(msg_json), content_type="application/json"))
-    assert body["error"]["code"] == models.ERR_INVALID_PARAMS, body
-    assert body["error"]["data"]["reason"] == "invalid_envelope"
+    raw = _send_raw(msg_json)
+    # Older interpreters (CPython 3.9's json scanner) hit RecursionError
+    # parsing very deep bodies; the server then rejects at the parse layer.
+    # Either way it must be a clean JSON-RPC error with nothing logged.
+    try:
+        json.loads(raw)
+        parses = True
+    except RecursionError:
+        parses = False
+    body = _assert_well_formed(c.post(RPC, data=raw, content_type="application/json"))
+    if parses:
+        assert body["error"]["code"] == models.ERR_INVALID_PARAMS, body
+        assert body["error"]["data"]["reason"] == "invalid_envelope"
+    else:
+        assert body["error"]["code"] == models.ERR_PARSE, body
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert not errors, [r.getMessage() for r in errors]
 
