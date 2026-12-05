@@ -1,4 +1,5 @@
 __all__ = [
+    "A2ATransport",
     "AgentHiveClient",
     "AgentMatrixTransport",
     "BoTTubeClient",
@@ -21,6 +22,7 @@ __all__ = [
     "udp_send",
 ]
 
+from .a2a import A2ATransport
 from .agenthive import AgentHiveClient
 from .agentmatrix import AgentMatrixTransport
 from .bottube import BoTTubeClient

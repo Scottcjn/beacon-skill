@@ -9,6 +9,18 @@ For the current state of the protocol, see [README.md](README.md). For mechanism
 
 ## Unreleased
 
+### Added
+- **A2A (Agent2Agent) interop**, protocol 1.0 ([docs/A2A_INTEROP.md](docs/A2A_INTEROP.md)). New `beacon_skill.a2a` package and `A2ATransport`, which makes 14 transports.
+  - **Serve:** `beacon a2a serve` publishes an A2A Agent Card at `/.well-known/agent-card.json` (legacy `/.well-known/agent.json` too) and a JSON-RPC endpoint at `/a2a`. It handles `SendMessage`, `GetTask` and `CancelTask`, and accepts the v0.3 names as well.
+  - **Call:** `beacon a2a send` and `A2AClient` call other agents.
+  - **Card:** `beacon a2a card` prints the card. It embeds the signed Beacon agent card under the Beacon envelope extension (`#beacon-envelope-extension-v1`).
+  - **Envelopes:** a signed Beacon envelope rides unchanged in an A2A data part and still verifies on the far side, including after the official SDK's protobuf hop, which turns integers into floats. The receiver's reply comes back signed by the receiver.
+  - **Trust:** plain A2A messages are recorded as `verified: false` and never re-signed. Envelopes that fail the signature check or the freshness/replay check are rejected.
+  - **Bounds:** request body, task store and parts per message are limited. The client verifies TLS by default, caps response size, and has an SSRF guard (same-origin RPC URL only).
+  - **Interop loop:** `beacon a2a loop [--peer URL] [--sdk] [--json]` runs the whole round trip and reports pass/fail per check.
+  - **Not supported:** streaming, push notifications and JSON-RPC batch.
+- New optional `a2a` extra (`pip install "beacon-skill[a2a]"`) installs the official `a2a-sdk>=1.0`. It is only used by `beacon a2a loop --sdk` and optional tests; the A2A server and client themselves need no new dependencies.
+
 ### Security
 - `beacon init` no longer writes `"verify_ssl": false` into new configs; the template now matches the verified-TLS default. Existing configs that still carry `verify_ssl: false` get a one-time stderr warning at load (silenced by `BEACON_INSECURE_SKIP_TLS_VERIFY`; the opt-out itself is `"verify_ssl": false`). Complements [#925](https://github.com/Scottcjn/beacon-skill/pull/925) by @xxzzzzy, which flips the code default.
 - **RustChain TLS is verified when `rustchain.verify_ssl` is missing** ([#950](https://github.com/Scottcjn/beacon-skill/pull/950)). All four CLI RustChain clients (`rustchain balance`, `rustchain pay`, the agent-loop anchor and the anchor manager) used to fall back to *unverified* TLS when the key was absent, and treated the string `"false"` as "verify". The only opt-out is now an explicit `"verify_ssl": false` (or `0`/`"false"`/`"no"`). A node reached by raw IP, whose certificate doesn't match, now fails closed; the CLI prints a one-line "TLS certificate verification failed for <host>" message instead of a traceback.
