@@ -20,6 +20,7 @@ LOCAL_CHECKS = {
     "replay_rejected",
     "get_task",
     "cancel_terminal_rejected",
+    "streaming_roundtrip",
 }
 
 

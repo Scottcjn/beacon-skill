@@ -36,6 +36,26 @@ LEGACY_METHOD_ALIASES: Dict[str, str] = {
     "tasks/cancel": METHOD_CANCEL_TASK,
 }
 
+#: Streaming send (answered with ``text/event-stream``). Kept out of
+#: ``LEGACY_METHOD_ALIASES`` because its answer is not a single JSON body.
+METHOD_SEND_STREAMING = "SendStreamingMessage"
+LEGACY_STREAMING_ALIASES: Dict[str, str] = {"message/stream": METHOD_SEND_STREAMING}
+
+#: SSE media type for streaming answers. Each SSE ``data:`` field carries one
+#: complete JSON-RPC response object whose ``result`` is a StreamResponse:
+#: 1.0 wraps it as exactly one of ``{"task"}``, ``{"message"}``,
+#: ``{"statusUpdate"}``, ``{"artifactUpdate"}``; v0.3 sends the bare object
+#: with ``kind`` ``task`` / ``message`` / ``status-update`` / ``artifact-update``.
+SSE_MEDIA_TYPE = "text/event-stream"
+STREAM_RESULT_KEYS = ("task", "message", "statusUpdate", "artifactUpdate")
+#: v0.3 ``kind`` of a streamed bare object -> 1.0 StreamResponse key.
+LEGACY_STREAM_KINDS: Dict[str, str] = {
+    "task": "task",
+    "message": "message",
+    "status-update": "statusUpdate",
+    "artifact-update": "artifactUpdate",
+}
+
 # ── Task states ──
 
 TASK_STATE_SUBMITTED = "TASK_STATE_SUBMITTED"

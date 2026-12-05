@@ -208,6 +208,53 @@ asyncio.run(main("http://127.0.0.1:PORT"))
   exists, but its docstring says it is "not viable itself" (bootstrap only).
 - Deps pulled in: httpx, protobuf, pydantic, google-api-core, json-rpc, starlette, sse-starlette (all optional for Beacon).
 
+## 8a. Streaming (`SendStreamingMessage`, SSE) [SDK] + [RAN], 2026-12-05 (round 2)
+
+The spec site was unreachable from the build box during round 2 (ETIMEDOUT), so everything here
+comes from a2a-sdk 1.4.0 source and from running it, not from spec text.
+
+- **Request:** `method: "SendStreamingMessage"`, params = `MessageToDict(SendMessageRequest)` (same as
+  `SendMessage`), POSTed to the interface url (`client/transports/jsonrpc.py::send_message_streaming`).
+  The SDK client streams only if `ClientConfig(streaming=True)` **and** `card.capabilities.streaming`
+  is true (`client/base_client.py`); otherwise it does a non-streaming `SendMessage`.
+- **Response framing:** `text/event-stream`. Each SSE `data:` field is a complete JSON-RPC response
+  `{"jsonrpc","id","result": StreamResponse}`. `StreamResponse` is a 1.0 oneof with exactly one of
+  `task` | `message` | `statusUpdate` | `artifactUpdate` (`proto_utils.to_stream_response`, camelCase).
+- **TaskStatusUpdateEvent (1.0):** `taskId`, `contextId`, `status`, `metadata`. There is **no `final`**
+  field (v0.3 required `final`). **TaskArtifactUpdateEvent:** `taskId`, `contextId`, `artifact`,
+  `append`, `lastChunk`, `metadata`.
+- **Mid-stream errors:** `event: error` with data = a JSON-RPC error response
+  (`server/routes/jsonrpc_dispatcher.py`); the SDK client raises the typed error (`_handle_sse_error`).
+- **Errors before the stream:** the SDK server pulls the first event eagerly, so validation errors come
+  back as a plain JSON body ([RAN]: HTTP 200, `application/json`, -32602). The SDK client reads any
+  non-`text/event-stream` response as one JSON-RPC response (`http_helpers.send_http_stream_request`).
+- **sse_starlette framing:** CRLF line ends (`data: {...}\r\n\r\n`), `Cache-Control: no-store`,
+  `X-Accel-Buffering: no`, `:` ping comments every **15 s** by default. The SDK client parser joins
+  `data` lines with LF, ignores comments, and yields only on a blank line.
+- **Ordering:** the SDK server source says a stream "must start with" a Task or Message. [RAN] against
+  an SDK Beacon-aware agent with the card's streaming flag set: `task(TASK_STATE_SUBMITTED)`, then
+  `statusUpdate(TASK_STATE_COMPLETED)` carrying the signed reply in `status.message`.
+- **Termination:** the SDK base client stops after a `message` event; for task streams it reads until
+  the connection closes.
+- **v0.3 `message/stream`** (`compat/v0_3/types.py`): the result is a bare `Task` | `Message` |
+  `TaskStatusUpdateEvent` (`kind: "status-update"`, `final: bool` required) | `TaskArtifactUpdateEvent`
+  (`kind: "artifact-update"`).
+- **Beacon's choices** (server.py / client.py): the server sends task(SUBMITTED), statusUpdate(WORKING),
+  final task (= the `SendMessage` result), then closes; v0.3 callers get `kind` task / status-update
+  (`final: false`, `working`) / task. The client converts v0.3 events to 1.0 and folds updates into
+  the last Task before binding the reply.
+
+## 8b. Other SDKs
+
+- **`@a2a-js/sdk` 1.3.0** (npm `latest` on 2026-12-05; Node >= 20; deps `jose`, peer `express`
+  ^4.21.2 || ^5.1.0) implements spec 1.0.0. [RAN] (`tests/test_a2a_js_interop.py`): its client picks
+  `transport: "JSONRPC"`, `protocol_version: "1.0"` from `supportedInterfaces` and fetches
+  `/.well-known/agent-card.json`. Unlike the Python SDK it keeps integers in `data` parts as integers,
+  so `ts` crosses unchanged.
+- Its server's `jsonRpcHandler` treats a **missing** `A2A-Version` header as 0.3 (Beacon's client always
+  sends one). `cancelTask` on an already-canceled task returns the task; the Python SDK returns -32002.
+- Not captured on the wire: the exact `A2A-Version` / `A2A-Extensions` headers the JS client sends.
+
 ## 9. Not confirmed / open
 
 - Spec §9.4 does not show the JSON-RPC name of the push-config *create* method. The SDK uses `CreateTaskPushNotificationConfig`. It is out of scope.
@@ -233,3 +280,9 @@ asyncio.run(main("http://127.0.0.1:PORT"))
   `1.0` there until this run; it now sends `0.3` (and `X-A2A-Extensions`) to v0.3 interfaces.
 - v0.3 peers: tested only against a stub written from `compat/v0_3/types.py` shapes (`tests/test_a2a_client_v03.py`)
   and the SDK's own v0.3 compat mode, not against an independent v0.3 implementation.
+- v0.3 card required fields (used by `validate_a2a_card` for cards without `supportedInterfaces`) come from
+  the SDK's `compat/v0_3/types.py` `AgentCard`: `name`, `description`, `url`, `version`, `capabilities`,
+  `defaultInputModes`, `defaultOutputModes`, `skills`. Cross-checked against that pydantic model and
+  `parse_agent_card` in `tests/test_a2a_v03_gaps.py`.
+- v0.3 streaming: tested only against a stub built from `compat/v0_3` shapes, not the SDK's
+  `enable_v0_3_compat` streaming path.

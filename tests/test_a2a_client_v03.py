@@ -250,6 +250,6 @@ def test_loop_peer_mode_against_v03_peer():
     checks = {c["name"]: c for c in report["checks"]}
     assert checks["plain_message"]["ok"] is True
     assert checks["response_shape"]["ok"] is True, checks["response_shape"]
-    # card_valid applies the 1.0 card rules; a v0.3 card has no supportedInterfaces.
-    assert checks["card_valid"]["ok"] is False
-    assert "supportedInterfaces" in checks["card_valid"]["detail"]
+    # A v0.3 card (top-level url, no supportedInterfaces) is judged by the v0.3 rules.
+    assert checks["card_valid"]["ok"] is True, checks["card_valid"]
+    assert checks["card_valid"]["detail"] == "valid (v0.3 card)"

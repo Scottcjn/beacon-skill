@@ -4,6 +4,50 @@ Long-form release notes for the most recent and currently-shipping versions of `
 
 ---
 
+## v2.18.0 — 2026-12-05 — A2A interop
+
+**For the impatient:** Beacon now speaks A2A (Agent2Agent) protocol 1.0, both as a server and as a client, and signed Beacon envelopes survive the trip. This is the first PyPI release since 2.16.1; 2.17.0 was never published, so everything since 2.16.1 is in this one. Full list in [CHANGELOG.md](CHANGELOG.md).
+
+```bash
+pip install -U "beacon-skill>=2.18.0"
+beacon a2a loop --json          # prove the round trip locally
+```
+
+### A2A (Agent2Agent) interop
+
+- `beacon a2a serve` publishes an Agent Card at `/.well-known/agent-card.json` and a JSON-RPC endpoint at `/a2a` (`SendMessage`, `GetTask`, `CancelTask`; the v0.3 names are accepted too).
+- `beacon a2a send`, `A2AClient` and `A2ATransport` call any A2A agent.
+- A signed Beacon envelope rides in an A2A data part unchanged and still verifies on the far side, including after the official SDK's protobuf hop. The receiver's reply comes back signed by the receiver.
+- Plain A2A messages are recorded as `verified: false` and never re-signed. Envelopes that fail signature or freshness/replay checks are rejected.
+- Bounded request body, task store and parts per message; the client verifies TLS by default, caps response size, and refuses a cross-origin RPC URL unless told otherwise.
+- `beacon a2a loop [--peer URL] [--sdk] [--json]` runs the full check list and reports pass/fail per check. With `--sdk` (needs `pip install "beacon-skill[a2a]"`) it also tests against the official `a2a-sdk` client and servers.
+- Streaming: `SendStreamingMessage` (and the v0.3 `message/stream`) over SSE, served and called (`A2AClient.stream_message` / `stream_envelope`), with the same verification and reply binding as `SendMessage`.
+- Tested against the official Python `a2a-sdk` 1.4.0 and JavaScript `@a2a-js/sdk` 1.3.0, both directions; v0.3-only agents' cards are validated against the v0.3 rules.
+- Not supported yet: `SubscribeToTask`, push notifications, JSON-RPC batch.
+
+Details and the interop matrix: [docs/A2A_INTEROP.md](docs/A2A_INTEROP.md). The core A2A server and client add no new required dependencies.
+
+### Security
+
+- TLS is verified by default: `beacon init` no longer writes `"verify_ssl": false`, and the RustChain clients verify when the key is missing. The only opt-out is an explicit `"verify_ssl": false`.
+- Key revocation is enforced during verification, and `verify_envelope` fails closed on malformed input.
+- Relay registration needs a signature; contract writes and DNS registration need a relay token; relayed envelopes are verified.
+- Webhook transports cap body size and envelopes per request; x402 RTC verification is hardened and off by default.
+- Mnemonic identities use BIP39 PBKDF2 (legacy restores still work).
+
+### Also new
+
+- The Colony transport (`pip install "beacon-skill[colony]"`).
+- `beacon record emit` / `beacon record verify` for signed continuity records.
+- `beacon webhook serve --backend {flask,fastapi}`.
+
+### Upgrading
+
+- **Python 3.8 is no longer supported** (`requires-python >= 3.9`).
+- If your config still has `"verify_ssl": false` from an old `beacon init`, you will see a one-time warning; remove the line unless you really need unverified TLS.
+
+---
+
 ## What's new — May 2026 (toward v2.17.0)
 
 **For the impatient:** security-critical relay-auth fix, production-grade Webhook transport, AgentFolio dual-trust integration, and the documentation pass we owed everyone since BEP-DNS shipped.

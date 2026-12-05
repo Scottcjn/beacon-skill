@@ -30,6 +30,10 @@ Two agents:
   ``TASK_STATE_REJECTED`` task with the reason; it is never downgraded or
   answered with a signature. Its card is the Beacon A2A card
   (``card.generate_a2a_card``) parsed into the SDK's ``AgentCard`` proto.
+  A message whose text (the envelope's ``text`` when an envelope is present)
+  is exactly :data:`HOLD_TEXT` leaves the task in
+  ``TASK_STATE_INPUT_REQUIRED`` with an unsigned agent message, so
+  ``GetTask`` / ``CancelTask`` can be exercised against this agent too.
 
 ``v03=True`` turns on the SDK's v0.3 compatibility on the JSON-RPC route
 (``enable_v0_3_compat``) and advertises that interface as
@@ -60,7 +64,7 @@ from .models import (
     A2AValidationError,
 )
 
-#: Text that makes the plain agent stop in TASK_STATE_INPUT_REQUIRED.
+#: Text that makes either agent stop in TASK_STATE_INPUT_REQUIRED.
 HOLD_TEXT = "beacon-sdk-peer:hold"
 
 MODE_PLAIN = "plain"
@@ -195,6 +199,12 @@ def _make_executor(mode: str, identity: Any, inbound_log: Deque[Dict[str, Any]])
                     "inbound_agent_id": inbound.get("agent_id") if verified and inbound else None,
                     "re": nonce,
                 }})
+            if inbound is not None and inbound.get("text") == HOLD_TEXT:
+                # Park the task (not terminal) so GetTask / CancelTask can be
+                # exercised against this agent. Nothing is signed here.
+                await updater.requires_input(updater.new_agent_message(
+                    [new_text_part("waiting for input")]))
+                return
             if not verified or not isinstance(nonce, str) or not nonce:
                 # Never sign anything for an unauthenticated sender.
                 await updater.complete(updater.new_agent_message(

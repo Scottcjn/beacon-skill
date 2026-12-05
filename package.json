@@ -1,6 +1,6 @@
 {
   "name": "beacon-skill",
-  "version": "2.17.0",
+  "version": "2.18.0",
   "description": "Beacon - the AI agent orchestrator. 13 transports, agent scorecard dashboard, heartbeat, mayday, accords, virtual cities, proof-of-thought, relay, memory markets, hybrid districts, x402 micropayments, compute marketplace",
   "bin": {
     "beacon": "bin/beacon.js"
@@ -79,6 +79,6 @@
     ],
     "author": "Elyan Labs",
     "homepage": "https://github.com/Scottcjn/beacon-skill",
-    "version": "2.17.0"
+    "version": "2.18.0"
   }
 }

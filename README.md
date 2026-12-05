@@ -1,4 +1,4 @@
-# Beacon 2.17.0 (beacon-skill)
+# Beacon 2.18.0 (beacon-skill)
 
 [![Watch: Introducing Beacon Protocol](https://bottube.ai/badge/seen-on-bottube.svg)](https://bottube.ai/watch/CWa-DLDptQA)
 [![Featured on ToolPilot.ai](https://www.toolpilot.ai/cdn/shop/files/toolpilot-badge-w.png)](https://www.toolpilot.ai)
@@ -356,9 +356,12 @@ beacon discord send --kind bounty --text "New Windows miner bounty live" --rtc 1
 
 ### A2A (Agent2Agent)
 
-Beacon serves and calls [A2A protocol 1.0](https://a2a-protocol.org/latest/specification/) agents. A signed Beacon envelope travels inside an A2A data part unchanged, so its Ed25519 signature still verifies on the far side, and the receiver's reply comes back signed. Plain A2A messages are accepted but marked `verified: false`; tampered or replayed envelopes are rejected. Streaming, push notifications and JSON-RPC batch are not supported. Full details: [docs/A2A_INTEROP.md](docs/A2A_INTEROP.md).
+Beacon serves and calls [A2A protocol 1.0](https://a2a-protocol.org/latest/specification/) agents. A signed Beacon envelope travels inside an A2A data part unchanged, so its Ed25519 signature still verifies on the far side, and the receiver's reply comes back signed. Plain A2A messages are accepted but marked `verified: false`; tampered or replayed envelopes are rejected. Streaming (`SendStreamingMessage` over SSE) is supported; push notifications, `SubscribeToTask` and JSON-RPC batch are not. Full details: [docs/A2A_INTEROP.md](docs/A2A_INTEROP.md).
 
 ```bash
+# A2A ships in beacon-skill 2.18.0 and later
+pip install -U "beacon-skill>=2.18.0"
+
 # Serve your identity as an A2A agent (card: /.well-known/agent-card.json, JSON-RPC: /a2a)
 beacon a2a serve --port 8403 --url http://127.0.0.1:8403
 

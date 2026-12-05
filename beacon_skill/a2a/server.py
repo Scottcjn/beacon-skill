@@ -7,6 +7,17 @@
 - ``POST /a2a``: JSON-RPC 2.0 with ``SendMessage``, ``GetTask`` and
   ``CancelTask`` (plus the v0.3 aliases ``message/send``, ``tasks/get``,
   ``tasks/cancel``, which are answered in the v0.3 shape).
+- With ``streaming=True`` (the default): ``SendStreamingMessage`` (v0.3 alias
+  ``message/stream``) answered as ``text/event-stream``. The send runs the
+  exact ``SendMessage`` path first (validation, signature check, replay
+  window, inbox, handler, task store); any failure there is an ordinary
+  ``application/json`` JSON-RPC error and no stream is opened. On success the
+  stream carries, one JSON-RPC response per SSE ``data:`` field and all with
+  the request's ``id``: the Task in ``TASK_STATE_SUBMITTED`` (a stream must
+  start with a Task or Message), a ``TASK_STATE_WORKING`` ``statusUpdate``,
+  then the final Task, identical to the ``SendMessage`` result (signed reply
+  envelope in ``status.message``). Then the response ends. The number of
+  events is bounded by ``max_stream_events``.
 
 Security rules (see ``docs/a2a/DESIGN.md``):
 
@@ -60,11 +71,16 @@ from .models import (
     LEGACY_AGENT_CARD_PATHS,
     LEGACY_METHOD_ALIASES,
     LEGACY_ROLES,
+    LEGACY_STREAMING_ALIASES,
     LEGACY_TASK_STATES,
     METHOD_CANCEL_TASK,
     METHOD_GET_TASK,
     METHOD_SEND,
+    METHOD_SEND_STREAMING,
+    SSE_MEDIA_TYPE,
     TASK_STATE_CANCELED,
+    TASK_STATE_SUBMITTED,
+    TASK_STATE_WORKING,
     TERMINAL_STATES,
     A2AValidationError,
     jsonrpc_error,
@@ -79,6 +95,12 @@ A2A_RPC_PATH = "/a2a"
 DEFAULT_MAX_BODY = 262144
 DEFAULT_MAX_TASKS = 1000
 DEFAULT_MAX_PARTS = 32
+#: Upper bound on SSE events in one streaming answer. A stream from this
+#: server has at most 3 (submitted Task, working statusUpdate, final Task);
+#: with a lower bound the intermediate events are dropped, never the final Task.
+DEFAULT_MAX_STREAM_EVENTS = 16
+
+_STREAMING_METHODS = frozenset({METHOD_SEND_STREAMING}) | frozenset(LEGACY_STREAMING_ALIASES)
 
 #: A2A 1.0 methods that exist in the spec but this server does not implement.
 _UNSUPPORTED_METHODS = frozenset({
@@ -103,6 +125,16 @@ _V03_STATES = {v: k for k, v in LEGACY_TASK_STATES.items()}
 _V03_ROLES = {v: k for k, v in LEGACY_ROLES.items()}
 
 Handler = Callable[[Dict[str, Any]], Optional[Dict[str, Any]]]
+
+
+class _Stream:
+    """A streaming answer: fully computed events, sent as SSE after the checks."""
+
+    __slots__ = ("req_id", "events")
+
+    def __init__(self, req_id: Any, events: List[Dict[str, Any]]) -> None:
+        self.req_id = req_id
+        self.events = events
 
 
 class _RpcError(Exception):
@@ -312,6 +344,8 @@ def create_a2a_app(
     max_tasks: int = DEFAULT_MAX_TASKS,
     max_parts: int = DEFAULT_MAX_PARTS,
     store_inbox: bool = True,
+    streaming: bool = True,
+    max_stream_events: int = DEFAULT_MAX_STREAM_EVENTS,
 ):
     """Build the Flask app serving the Agent Card and the JSON-RPC endpoint.
 
@@ -322,11 +356,19 @@ def create_a2a_app(
     ``handler(inbound)`` receives the record from ``mapping.message_to_inbound``
     and returns an already-signed reply envelope or None. The default replies
     with a signed ``a2a_ack`` envelope from ``identity``.
+
+    ``streaming`` turns on ``SendStreamingMessage`` / ``message/stream`` and
+    the card's ``capabilities.streaming`` (see the module docstring); when
+    off, those methods get ``ERR_UNSUPPORTED_OPERATION``.
     """
     from flask import Flask, Response, request
     from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
     max_body = int(max_body)
+    streaming = bool(streaming)
+    max_stream_events = int(max_stream_events)
+    if max_stream_events < 1:
+        raise ValueError("max_stream_events must be >= 1")
     app = Flask(__name__)
     # One byte of headroom: werkzeug silently truncates a chunked body at
     # MAX_CONTENT_LENGTH, so reading max_body + 1 bytes is how an oversized
@@ -350,7 +392,9 @@ def create_a2a_app(
         current = app.config["A2A_URL"]
         with card_lock:
             if card_cache["card"] is None or card_cache["url"] != current:
-                card_cache["card"] = generate_a2a_card(identity, url=current, name=name)
+                card_cache["card"] = generate_a2a_card(
+                    identity, url=current, name=name, streaming=streaming
+                )
                 card_cache["url"] = current
             return card_cache["card"]
 
@@ -446,7 +490,41 @@ def create_a2a_app(
             raise _RpcError(ERR_INVALID_PARAMS, "params.id must be a non-empty string")
         return task_id
 
+    def _stream_events(params: Dict[str, Any], legacy: bool) -> List[Dict[str, Any]]:
+        """Run the SendMessage path, then render its outcome as stream events.
+
+        Everything that can fail (validation, signature, replay window,
+        handler) has run before this returns, so a failure is a plain JSON-RPC
+        error and no stream is opened.
+        """
+        task = _send(params)
+        tid, cid = task["id"], task["contextId"]
+        submitted = make_task(task_id=tid, context_id=cid, state=TASK_STATE_SUBMITTED)
+        working_status = make_task(task_id=tid, context_id=cid, state=TASK_STATE_WORKING)["status"]
+        if legacy:
+            status = dict(working_status)
+            status["state"] = _V03_STATES[TASK_STATE_WORKING]
+            events = [
+                _to_v03_task(submitted),
+                {"kind": "status-update", "taskId": tid, "contextId": cid,
+                 "status": status, "final": False},
+                _to_v03_task(task),
+            ]
+        else:
+            events = [
+                {"task": submitted},
+                {"statusUpdate": {"taskId": tid, "contextId": cid, "status": working_status}},
+                {"task": task},
+            ]
+        if len(events) > max_stream_events:
+            # Keep the final Task (it carries the signed reply) and, room
+            # permitting, the leading Task; drop intermediate updates.
+            events = events[: max_stream_events - 1] + [events[-1]]
+        return events
+
     def _dispatch(method: str, params: Dict[str, Any]) -> Any:
+        if method in _STREAMING_METHODS and streaming:
+            return _Stream(None, _stream_events(params, legacy=method in LEGACY_STREAMING_ALIASES))
         legacy = method in LEGACY_METHOD_ALIASES
         canonical = LEGACY_METHOD_ALIASES.get(method, method)
         if canonical == METHOD_SEND:
@@ -464,10 +542,13 @@ def create_a2a_app(
             raise _RpcError(ERR_UNSUPPORTED_OPERATION, f"method not supported: {method}")
         raise _RpcError(ERR_METHOD_NOT_FOUND, "method not found")
 
-    def _handle_rpc(body: bytes) -> Dict[str, Any]:
+    def _handle_rpc(body: bytes) -> Any:
+        """Return a JSON-RPC response dict, or a ``_Stream`` for a streaming send."""
         try:
             req = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            # RecursionError: a nesting bomb ("[" * 40000) under max_body. It is a
+            # parse failure, not an internal error, and must not log a traceback.
             return jsonrpc_error(None, ERR_PARSE, "parse error")
         if isinstance(req, list):
             return jsonrpc_error(None, ERR_INVALID_REQUEST, "batch requests are not supported")
@@ -488,7 +569,11 @@ def create_a2a_app(
             return jsonrpc_error(req_id, ERR_INVALID_PARAMS, "params must be an object")
         try:
             _check_version_header(request.headers.get(A2A_VERSION_HEADER))
-            return jsonrpc_result(req_id, _dispatch(method, params))
+            result = _dispatch(method, params)
+            if isinstance(result, _Stream):
+                result.req_id = req_id
+                return result
+            return jsonrpc_result(req_id, result)
         except _RpcError as exc:
             return jsonrpc_error(req_id, exc.code, exc.message, exc.data)
         except Exception:
@@ -514,7 +599,36 @@ def create_a2a_app(
             return _too_large()
         if len(body) > max_body:
             return _too_large()
-        return _json(_handle_rpc(body))
+        answer = _handle_rpc(body)
+        if isinstance(answer, _Stream):
+            return _sse(answer)
+        return _json(answer)
+
+    def _sse(stream: _Stream) -> Response:
+        # json.dumps without indent never emits a newline, so every event is
+        # one ``data:`` line. The generator holds only precomputed events and
+        # always ends: the stream is bounded and closes after the final Task.
+        frames: List[bytes] = []
+        for event in stream.events:
+            try:
+                data = json.dumps(jsonrpc_result(stream.req_id, event))
+            except Exception:
+                logger.exception("a2a: stream event not serializable")
+                err = json.dumps(jsonrpc_error(stream.req_id, ERR_INTERNAL, "internal error"))
+                frames.append(("event: error\ndata: " + err + "\n\n").encode("utf-8"))
+                break
+            frames.append(("data: " + data + "\n\n").encode("utf-8"))
+
+        def generate() -> Any:
+            for frame in frames:
+                yield frame
+
+        return Response(
+            generate(),
+            status=200,
+            mimetype=SSE_MEDIA_TYPE,
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
 
     @app.errorhandler(HTTPException)
     def _http_error(exc: HTTPException) -> Response:
@@ -557,6 +671,8 @@ class A2AServer:
         max_tasks: int = DEFAULT_MAX_TASKS,
         max_parts: int = DEFAULT_MAX_PARTS,
         store_inbox: bool = True,
+        streaming: bool = True,
+        max_stream_events: int = DEFAULT_MAX_STREAM_EVENTS,
     ) -> None:
         self.identity = identity
         self._public_url = url
@@ -569,6 +685,8 @@ class A2AServer:
             max_tasks=max_tasks,
             max_parts=max_parts,
             store_inbox=store_inbox,
+            streaming=streaming,
+            max_stream_events=max_stream_events,
         )
         self._server: Any = None
         self._thread: Optional[threading.Thread] = None
