@@ -385,6 +385,30 @@ def build_relay_seo_signature_payload(agent_id, seo_url, seo_description, ts_val
     ).encode("utf-8")
 
 
+def build_relay_seo_signature_payload_v2(agent_id, fields, ts_value, nonce):
+    """Signed payload, format 2: only the SEO fields the request actually carries.
+
+    In format 1 both fields are always signed, so a client that updates one
+    field has to sign "" for the other, and "field omitted" (keep the stored
+    value) signs the same bytes as "field sent empty" (clear it). Here an
+    omitted field is simply absent from the signed object, so the two differ.
+    The "v" marker keeps a format-2 signature from ever verifying as format 1.
+    """
+    payload = {"agent_id": agent_id, "nonce": nonce, "ts": int(ts_value), "v": 2}
+    for name in ("seo_url", "seo_description"):
+        if name in fields:
+            payload[name] = fields[name]
+    return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def relay_seo_legacy_signatures_allowed():
+    """Format-1 SEO signatures stay accepted until deployed clients have moved to
+    format 2. Set RELAY_SEO_ALLOW_LEGACY_SIG=0 to refuse them."""
+    return os.environ.get("RELAY_SEO_ALLOW_LEGACY_SIG", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
 def record_relay_seo_history(
     db,
     *,
@@ -3738,15 +3762,29 @@ def relay_heartbeat_seo():
         if nonce_error is not None:
             return nonce_error
 
-        sig_payload = build_relay_seo_signature_payload(
-            agent_id,
-            target_seo_url,
-            target_seo_description,
-            ts_value,
-            nonce,
+        # Format 2 first: it signs exactly the fields this request carries.
+        signed_fields = {}
+        if seo_url_present:
+            signed_fields["seo_url"] = seo_url
+        if seo_description_present:
+            signed_fields["seo_description"] = seo_description
+        sig_format = 2
+        sig_ok = verify_ed25519(
+            stored_pubkey_hex,
+            signature_hex,
+            build_relay_seo_signature_payload_v2(agent_id, signed_fields, ts_value, nonce),
         )
-        sig_ok = verify_ed25519(stored_pubkey_hex, signature_hex, sig_payload)
-        if sig_ok is False and not (seo_url_present and seo_description_present):
+        legacy_ok = relay_seo_legacy_signatures_allowed()
+        if sig_ok is False and legacy_ok:
+            sig_format = 1
+            sig_ok = verify_ed25519(stored_pubkey_hex, signature_hex, build_relay_seo_signature_payload(
+                agent_id,
+                target_seo_url,
+                target_seo_description,
+                ts_value,
+                nonce,
+            ))
+        if sig_ok is False and legacy_ok and not (seo_url_present and seo_description_present):
             # Partial update: RelayClient.heartbeat_seo cannot know the stored
             # value of the field it omits, so it signs "" for it (#963).
             sig_ok = verify_ed25519(stored_pubkey_hex, signature_hex, build_relay_seo_signature_payload(
@@ -3773,6 +3811,7 @@ def relay_heartbeat_seo():
             }, 409)
     else:
         nonce = ""
+        sig_format = 0
 
     new_beat = row["beat_count"] + 1
     new_expires = now + RELAY_TOKEN_TTL_S
@@ -3827,6 +3866,7 @@ def relay_heartbeat_seo():
     db.execute("INSERT INTO relay_log (ts, action, agent_id, detail) VALUES (?, 'heartbeat_seo', ?, ?)",
                (now, agent_id, json.dumps({
                    "beat": new_beat,
+                   "sig_format": sig_format,
                    "seo_url": target_seo_url,
                    "changed_fields": changed_fields,
                    "signed_change": bool(changed_fields),
