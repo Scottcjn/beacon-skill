@@ -1028,6 +1028,13 @@ Only for a **self-signed lab node** you run yourself, opt out in
 "rustchain": { "base_url": "https://<lab-node>", "verify_ssl": false }
 ```
 
+Signed transfers are bound to one network. `beacon rustchain pay` signs for
+`rustchain-mainnet-v2` by default; for another network set `rustchain.chain_id`
+in the config, or the `RUSTCHAIN_CHAIN_ID` environment variable:
+```json
+"rustchain": { "chain_id": "rustchain-testnet-v2" }
+```
+
 > **Upgraded from an older install?** `beacon init` before 2.17.0 wrote
 > `"verify_ssl": false` into every new config. Beacon now warns once at startup
 > when it finds that. Fix it by setting `"verify_ssl": true` (or deleting the

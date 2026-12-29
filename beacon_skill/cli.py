@@ -1452,6 +1452,7 @@ def cmd_rustchain_pay(args: argparse.Namespace) -> int:
     client = RustChainClient(
         base_url=_cfg_get(cfg, "rustchain", "base_url", default="https://rustchain.org"),
         verify_ssl=not rustchain_verify_ssl_is_off(cfg),
+        chain_id=_cfg_get(cfg, "rustchain", "chain_id", default="") or None,
     )
     payload = client.sign_transfer(
         private_key_hex=priv,
