@@ -137,6 +137,29 @@ class RelayClient:
         )
         return resp.json()
 
+    @staticmethod
+    def build_seo_signature_payload_v2(
+        agent_id: str,
+        fields: Dict[str, str],
+        ts_value: int,
+        nonce: str,
+    ) -> bytes:
+        """Format-2 payload: signs only the SEO fields being sent.
+
+        An omitted field is absent from the signed object, so "leave this field
+        alone" and "set this field to empty" are different signatures.
+        """
+        payload: Dict[str, Any] = {
+            "agent_id": agent_id,
+            "nonce": nonce,
+            "ts": int(ts_value),
+            "v": 2,
+        }
+        for name in ("seo_url", "seo_description"):
+            if name in fields:
+                payload[name] = fields[name]
+        return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
     def heartbeat_seo(
         self,
         identity: AgentIdentity,
@@ -167,10 +190,9 @@ class RelayClient:
             body["ts"] = ts_value
             body["nonce"] = nonce
             body["signature"] = identity.sign_hex(
-                self.build_seo_signature_payload(
+                self.build_seo_signature_payload_v2(
                     identity.agent_id,
-                    body.get("seo_url", "") or "",
-                    body.get("seo_description", "") or "",
+                    {k: body[k] for k in ("seo_url", "seo_description") if k in body},
                     ts_value,
                     nonce,
                 )
