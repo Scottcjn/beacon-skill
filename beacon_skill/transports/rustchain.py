@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import os
 import secrets
 import time
@@ -153,13 +154,34 @@ class RustChainKeypair:
         return RustChainKeypair.from_private_key_hex(sk_bytes.hex())
 
 
+# The network a signed transfer is valid on. The node binds this into the signed
+# message so a transfer signed for one network cannot be replayed on another,
+# and refuses signed transfers that leave it out (CHAIN_ID_REQUIRED).
+DEFAULT_CHAIN_ID = "rustchain-mainnet-v2"
+_CHAIN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def resolve_chain_id(chain_id: Optional[str] = None) -> str:
+    """Pick the chain id to sign for: explicit value, else $RUSTCHAIN_CHAIN_ID,
+    else mainnet. Raises RustChainError when the value is not one the node accepts."""
+    value = chain_id if chain_id not in (None, "") else os.environ.get("RUSTCHAIN_CHAIN_ID", "")
+    value = str(value or DEFAULT_CHAIN_ID).strip()
+    if not _CHAIN_ID_RE.fullmatch(value):
+        raise RustChainError(
+            "chain_id must be 1-64 characters of letters, digits, '.', '_' or '-'"
+        )
+    return value
+
+
 class RustChainClient:
     def __init__(
         self,
         base_url: str = "https://rustchain.org",
         timeout_s: int = 20,
         verify_ssl: bool = True,
+        chain_id: Optional[str] = None,
     ):
+        self.chain_id = resolve_chain_id(chain_id)
         self.base_url = base_url.rstrip("/")
         self.timeout_s = timeout_s
         self.verify_ssl = verify_ssl
@@ -192,18 +214,29 @@ class RustChainClient:
         amount_rtc: float,
         memo: str = "",
         nonce: Optional[int] = None,
+        chain_id: Optional[str] = None,
     ) -> Dict[str, Any]:
+        """Sign a transfer the way the node verifies it at /wallet/transfer/signed.
+
+        The node rebuilds the signed bytes from the request: sorted-key compact
+        JSON of from/to/amount/memo/nonce/chain_id, with the nonce as a STRING.
+        The request body carries the nonce as an integer and the same chain_id.
+        """
         kp = RustChainKeypair.from_private_key_hex(private_key_hex)
         sk = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(kp.private_key_hex))
         if nonce is None:
             nonce = int(time.time() * 1000)
+        if isinstance(nonce, bool) or not isinstance(nonce, int) or nonce <= 0:
+            raise RustChainError("nonce must be a positive integer")
+        chain = resolve_chain_id(chain_id) if chain_id else self.chain_id
 
         tx_data = {
             "from": kp.address,
             "to": to_address,
             "amount": float(amount_rtc),
             "memo": memo,
-            "nonce": nonce,
+            "nonce": str(nonce),
+            "chain_id": chain,
         }
         msg = json.dumps(tx_data, sort_keys=True, separators=(",", ":")).encode()
         sig = sk.sign(msg).hex()
@@ -213,6 +246,7 @@ class RustChainClient:
             "to_address": to_address,
             "amount_rtc": float(amount_rtc),
             "nonce": nonce,
+            "chain_id": chain,
             "signature": sig,
             "public_key": kp.public_key_hex,
             "memo": memo,
