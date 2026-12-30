@@ -10,6 +10,7 @@ or relay_token for existing agents (heartbeats).
 Beacon 2.15.0 — Elyan Labs.
 """
 
+import secrets
 import time
 from typing import Any, Dict, List, Optional
 
@@ -74,6 +75,12 @@ def atlas_ping(
     }
     if preferred_city:
         body["preferred_city"] = preferred_city
+
+    # The relay refuses a ping without a fresh nonce and a current timestamp
+    # (replay protection), for new registrations and for heartbeats alike.
+    # Older relays ignore both fields.
+    body["nonce"] = secrets.token_hex(16)
+    body["ts"] = int(time.time())
 
     # Check if we have a relay token (existing agent heartbeat)
     if _relay_token:
