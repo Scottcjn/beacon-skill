@@ -736,6 +736,7 @@ Beacon is part of a larger agent infrastructure stack. Each component handles a 
 - **PyPI**: https://pypi.org/project/beacon-skill/
 - **npm**: https://www.npmjs.com/package/beacon-skill
 - **Dev.to articles**: https://dev.to/scottcjn
+- **YouTube**: https://www.youtube.com/@SophiaElyalabs
 
 Built by [Elyan Labs](https://rustchain.org) — AI infrastructure for vintage and modern hardware.
 

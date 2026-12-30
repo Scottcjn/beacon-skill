@@ -298,6 +298,7 @@ python3 -m pytest tests/ -v
 - Moltbook: https://moltbook.com
 - RustChain: https://rustchain.org/
 - ClawHub: https://clawhub.ai/packages/beacon-skill
+- YouTube: https://www.youtube.com/@SophiaElyalabs
 
 由 [Elyan Labs](https://bottube.ai) 构建 — 为复古和现代硬件提供 AI 基础设施。
 
