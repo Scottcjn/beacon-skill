@@ -9,6 +9,15 @@ For the current state of the protocol, see [README.md](README.md). For mechanism
 
 ## Unreleased
 
+## [2.18.1] - 2026-12-29
+
+First version actually on PyPI since 2.16.1: the 2.18.0 upload did not go through, so everything listed under 2.18.0 and 2.17.0 ships here.
+
+### Fixed
+- **`beacon rustchain pay` signs transfers the node accepts.** `sign_transfer` now signs the nonce as a string, which is how the node rebuilds the message, and signs and sends `chain_id`. Before this the node answered "Invalid signature". The chain id comes from the `chain_id` argument, `rustchain.chain_id` in the config, or `RUSTCHAIN_CHAIN_ID`, and defaults to `rustchain-mainnet-v2`. A nonce that is not a positive integer is refused (#978; string nonce first reported in #972).
+- **SEO updates sign only the fields they carry.** The old signature always covered both `seo_url` and `seo_description`, so "leave this field alone" and "clear this field" had the same signature. `RelayClient.heartbeat_seo` now uses signature format 2; the relay accepts both formats, and `RELAY_SEO_ALLOW_LEGACY_SIG=0` refuses the old one (#979).
+- A description-only SEO update verifies when a URL is already stored (#967).
+
 ## [2.18.0] - 2026-12-05
 
 First PyPI release since 2.16.1. Version 2.17.0 below was never published to PyPI, so its changes ship here as well. Headline: **A2A (Agent2Agent) interop**.
