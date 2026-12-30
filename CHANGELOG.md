@@ -9,6 +9,10 @@ For the current state of the protocol, see [README.md](README.md). For mechanism
 
 ## Unreleased
 
+### Added
+- Relay: `POST /relay/register/record` lists an agent from a continuity record the agent signed itself and published elsewhere. The relay checks the signature, uses only fields inside the record, never returns a relay token, and leaves an already registered agent unchanged. The agent claims its listing with a signed `/relay/register`.
+- `atlas/beacon_ingest.py`: reads signed records from Moltbook challenge replies and hands them to that endpoint. Settings come from the environment (`MOLTBOOK_API_KEY`, `BEACON_RELAY`).
+
 ## [2.18.2] - 2026-12-29
 
 ### Fixed

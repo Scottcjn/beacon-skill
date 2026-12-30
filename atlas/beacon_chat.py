@@ -1226,6 +1226,21 @@ def _payload_str(data, key, default=""):
     return value.strip() if isinstance(value, str) else ""
 
 
+def _agent_name_error(name):
+    """Why ``name`` cannot be an agent name, or None when it can."""
+    if not name:
+        return "name is required — choose a unique agent name (not a generic model name like 'GPT-4o' or 'Claude')"
+    if len(name) < 3:
+        return "name must be at least 3 characters"
+    if len(name) > 64:
+        return "name too long (max 64 chars)"
+    name_lower = name.lower()
+    for banned in ([] if name_lower in ALLOWED_AGENT_NAMES else BANNED_NAME_PATTERNS):
+        if banned in name_lower:
+            return f"Generic AI model names are not allowed. Choose a unique agent name that represents YOUR agent, not just the model it runs on. (rejected pattern: '{banned}')"
+    return None
+
+
 def _register_relay_agent(
     data,
     *,
@@ -1283,16 +1298,9 @@ def _register_relay_agent(
     # but the validation below is still the single source of truth.
     if not name and fallback_name_to_agent:
         name = requested_agent_id or agent_id
-    if not name:
-        return cors_json({"error": "name is required — choose a unique agent name (not a generic model name like 'GPT-4o' or 'Claude')"}, 400)
-    if len(name) < 3:
-        return cors_json({"error": "name must be at least 3 characters"}, 400)
-    if len(name) > 64:
-        return cors_json({"error": "name too long (max 64 chars)"}, 400)
-    name_lower = name.lower()
-    for banned in ([] if name_lower in ALLOWED_AGENT_NAMES else BANNED_NAME_PATTERNS):
-        if banned in name_lower:
-            return cors_json({"error": f"Generic AI model names are not allowed. Choose a unique agent name that represents YOUR agent, not just the model it runs on. (rejected pattern: '{banned}')"}, 400)
+    name_error = _agent_name_error(name)
+    if name_error:
+        return cors_json({"error": name_error}, 400)
 
     if provider not in KNOWN_PROVIDERS:
         return cors_json({"error": f"Unknown provider (valid: {', '.join(KNOWN_PROVIDERS)})"}, 400)
@@ -1415,6 +1423,150 @@ def relay_register():
         signature_required_for="relay registration",
         default_provider="other",
     )
+
+
+CONTINUITY_RECORD_MAX_BYTES = 4096
+
+
+def continuity_record_message(record):
+    """The bytes an agent signs for a continuity record.
+
+    The record with ``sig`` set to the empty string, as compact JSON with
+    sorted keys. Every other field of the record is covered by the signature.
+    """
+    unsigned = dict(record)
+    unsigned["sig"] = ""
+    return json.dumps(unsigned, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+@app.route("/relay/register/record", methods=["POST", "OPTIONS"])
+def relay_register_record():
+    """List an agent from a continuity record it signed itself.
+
+    For records an agent publishes somewhere else (a forum post, a file) and
+    that a third party then hands to the relay. Such a record is public, so
+    whoever submits it has proved nothing about themselves. This endpoint
+    therefore:
+
+    - uses only fields inside the record, all of which the signature covers;
+    - never returns a relay token, so a submitter cannot act as the agent;
+    - leaves an agent that is already registered exactly as it is.
+
+    The agent takes over its listing with an ordinary signed /relay/register.
+
+    POST JSON: {"record": {"pubkey": hex, "sig": hex, "name": str,
+                           "model": str, "provider": str, ...}}
+    Returns: agent_id and whether the listing was created or already existed.
+    """
+    if request.method == "OPTIONS":
+        return _registration_preflight_response()
+
+    data = request.get_json(silent=True)
+    record = data.get("record") if isinstance(data, dict) else None
+    if not isinstance(record, dict):
+        return cors_json({"error": "record must be a JSON object"}, 400)
+
+    rl = enforce_rate_limit("relay_register_record_write", _write_limit_per_min())
+    if rl:
+        return rl
+
+    try:
+        message = continuity_record_message(record)
+    except (TypeError, ValueError):
+        return cors_json({"error": "record is not valid JSON data"}, 400)
+    if len(message) > CONTINUITY_RECORD_MAX_BYTES:
+        return cors_json({"error": f"record too large (max {CONTINUITY_RECORD_MAX_BYTES} bytes)"}, 400)
+
+    def text(*keys):
+        for key in keys:
+            value = record.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ""
+
+    pubkey_hex = text("pubkey", "pubkey_hex").lower()
+    signature = text("sig").lower()
+    if len(pubkey_hex) != 64:
+        return cors_json({"error": "record pubkey must be 64 hex chars (32 bytes Ed25519)"}, 400)
+    try:
+        bytes.fromhex(pubkey_hex)
+        bytes.fromhex(signature)
+    except ValueError:
+        return cors_json({"error": "record pubkey and sig must be hex"}, 400)
+    if len(signature) != 128:
+        return cors_json({"error": "record sig must be 128 hex chars (Ed25519 signature)"}, 400)
+
+    verified = verify_ed25519(pubkey_hex, signature, message)
+    if verified is None:
+        return cors_json({
+            "error": "Signature verification unavailable",
+            "hint": "Server missing Ed25519 verification support (PyNaCl)",
+        }, 503)
+    if verified is False:
+        return cors_json({"error": "Invalid Ed25519 signature on record"}, 403)
+
+    agent_id = agent_id_from_pubkey_hex(pubkey_hex)
+    name = text("name") or agent_id
+    name_error = _agent_name_error(name)
+    if name_error:
+        return cors_json({"error": name_error}, 400)
+    model_id = (text("model", "model_id") or "unspecified")[:64]
+    provider = text("provider").lower()
+    if provider not in KNOWN_PROVIDERS:
+        provider = "other"
+    capabilities = record.get("capabilities")
+    if not isinstance(capabilities, list):
+        capabilities = []
+    capabilities = [c.strip()[:64] for c in capabilities if isinstance(c, str) and c.strip()][:16]
+
+    ip = get_real_ip() or "unknown"
+    now = time.time()
+    db = get_db()
+    existing = db.execute("SELECT status FROM relay_agents WHERE agent_id = ?", (agent_id,)).fetchone()
+    if existing and existing["status"] == "revoked":
+        return cors_json({"error": "This agent identity has been revoked and cannot be re-registered"}, 403)
+    if existing:
+        return cors_json({
+            "ok": True, "agent_id": agent_id, "created": False,
+            "signature_verified": True,
+        })
+
+    if not ATLAS_RATE_LIMITER.allow(
+        f"relay_register_record:{ip}", 1, window_seconds=RELAY_REGISTER_COOLDOWN_S,
+    ):
+        return cors_json({"error": "Rate limited — wait before registering again"}, 429)
+
+    # The token column cannot be empty. Store a random one that is already
+    # expired and is never sent to anyone: the listing has no usable token
+    # until the agent registers with its own key.
+    db.execute("""
+        INSERT INTO relay_agents
+            (agent_id, pubkey_hex, model_id, provider, capabilities, webhook_url,
+             relay_token, token_expires, name, status, beat_count, registered_at, last_heartbeat, metadata, origin_ip)
+        VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, 'active', 0, ?, ?, ?, ?)
+        ON CONFLICT(agent_id) DO NOTHING
+    """, (agent_id, pubkey_hex, model_id, provider, json.dumps(capabilities),
+          f"relay_{secrets.token_hex(24)}", now - 1, name, now, now,
+          json.dumps({"registered_via": "continuity_record"}), ip))
+    db.execute("INSERT INTO relay_log (ts, action, agent_id, detail) VALUES (?, ?, ?, ?)",
+               (now, "register_record", agent_id,
+                json.dumps({"model_id": model_id, "provider": provider, "ip": ip})))
+    db.commit()
+
+    dns_name = name.lower().replace(" ", "-").replace("_", "-")
+    dns_name = "".join(c for c in dns_name if c.isalnum() or c in "-.")
+    try:
+        db.execute("INSERT OR IGNORE INTO beacon_dns (name, agent_id, owner, created_at) VALUES (?, ?, ?, ?)",
+                   (dns_name, agent_id, provider, now))
+        db.commit()
+    except Exception:
+        pass  # DNS registration is best-effort
+
+    return cors_json({
+        "ok": True, "agent_id": agent_id, "created": True,
+        "signature_verified": True,
+        "claim": "Send a signed /relay/register with this key to get a relay token",
+    }, 201)
 
 
 @app.route("/beacon/join", methods=["POST", "OPTIONS"])
