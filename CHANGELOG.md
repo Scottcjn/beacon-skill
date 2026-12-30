@@ -9,6 +9,14 @@ For the current state of the protocol, see [README.md](README.md). For mechanism
 
 ## Unreleased
 
+## [2.18.2] - 2026-12-29
+
+### Fixed
+- **`atlas_ping` sends a nonce and a timestamp.** The relay in this repository refuses `/relay/ping` without them, so pings from the packaged client and from the `beacon` loop were answered with HTTP 400 by a relay running current code. Older relays ignore both fields, so this client works with either (#982).
+
+### Added
+- Relay (`atlas/beacon_chat.py`): `BEACON_CHAT_BACKENDS` spreads `/api/chat` over several model servers with failover, a guard prompt is prepended to every persona, and `BEACON_NAME_ALLOWLIST` extends the names let past the generic-name filter (#981). Server code only; the installed package is unaffected.
+
 ## [2.18.1] - 2026-12-29
 
 First version actually on PyPI since 2.16.1: the 2.18.0 upload did not go through, so everything listed under 2.18.0 and 2.17.0 ships here.
